@@ -129,6 +129,25 @@ docker run -d \
   ghcr.io/sinkaroid/jandapress:latest
 ```
 
+Optional low-memory tuning flags (omitted by default so Tokio and glibc keep native defaults):
+
+```bash
+docker run -d \
+  --name=jandapress \
+  --restart unless-stopped \
+  -p 8066:3000 \
+  -e REDIS_URL='redis://default:somenicepassword@redis-666.c10.us-east-6-6.ec666.cloud.redislabs.com:1337' \
+  -e EXPIRE_CACHE='1' \
+  -e NHENTAI_API_KEY='some_nice_key' \
+  -e TOKIO_WORKER_THREADS='2' \
+  -e MALLOC_ARENA_MAX='2' \
+  -e MALLOC_MMAP_THRESHOLD_='131072' \
+  -e MALLOC_TRIM_THRESHOLD_='131072' \
+  -e MALLOC_TOP_PAD_='65536' \
+  -e MALLOC_TRIM='true' \
+  ghcr.io/sinkaroid/jandapress:latest
+```
+
 ### Redis (Docker or Podman)
 
 Dedicated lightweight Redis image configured for `jandapress`:

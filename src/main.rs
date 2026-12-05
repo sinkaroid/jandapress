@@ -44,7 +44,7 @@ async fn main() {
     info!("Starting Jandapress Version {}", env!("CARGO_PKG_VERSION"));
 
     // 3. Initialize Custom Prometheus Metrics Collector
-    metrics::init_metrics();
+    metrics::init_metrics(config.malloc_trim);
 
     // 4. Create JandaPress Shared State Client
     let janda = JandaPress::new(&config);

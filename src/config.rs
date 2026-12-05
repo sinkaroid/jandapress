@@ -8,6 +8,7 @@ pub struct Config {
     pub expire_cache: u64, // In hours
     pub nhentai_api_key: Option<String>,
     pub user_agent: String,
+    pub malloc_trim: bool,
 }
 
 fn clean_env_val(val: String) -> String {
@@ -19,6 +20,10 @@ fn clean_env_val(val: String) -> String {
         return trimmed[1..trimmed.len() - 1].to_string();
     }
     trimmed.to_string()
+}
+
+fn parse_bool_env(val: &str) -> bool {
+    matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
 impl Config {
@@ -35,7 +40,7 @@ impl Config {
         let jandapress_graphql = env::var("JANDAPRESS_GRAPHQL")
             .ok()
             .map(clean_env_val)
-            .map(|val| val.trim().to_lowercase() == "true")
+            .map(|val| parse_bool_env(&val))
             .unwrap_or(true);
 
         let redis_url = env::var("REDIS_URL")
@@ -66,6 +71,12 @@ impl Config {
                 )
             });
 
+        let malloc_trim = env::var("MALLOC_TRIM")
+            .ok()
+            .map(clean_env_val)
+            .map(|val| parse_bool_env(&val))
+            .unwrap_or(false);
+
         Self {
             port,
             jandapress_graphql,
@@ -73,6 +84,22 @@ impl Config {
             expire_cache,
             nhentai_api_key,
             user_agent,
+            malloc_trim,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bool_env;
+
+    #[test]
+    fn test_parse_bool_env() {
+        assert!(parse_bool_env("true"));
+        assert!(parse_bool_env(" TRUE "));
+        assert!(parse_bool_env("1"));
+        assert!(!parse_bool_env("false"));
+        assert!(!parse_bool_env("0"));
+        assert!(!parse_bool_env(""));
     }
 }

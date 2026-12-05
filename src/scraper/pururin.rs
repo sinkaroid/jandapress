@@ -206,7 +206,7 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
     let res = parse_gallery_document(&Html::parse_document(pruned_html), book_id);
 
     // 2. Adaptive fallback: if pruned parsing failed, re-parse full HTML
-    if res.is_err() {
+    if res.is_err() && pruned_html.len() < html_str.len() {
         let full_doc = Html::parse_document(&html_str);
         return parse_gallery_document(&full_doc, book_id);
     }
@@ -265,7 +265,7 @@ pub async fn scrape_search(janda: &JandaPress, key: &str, page: u32) -> Result<V
     let mut content = parse_search_document(&Html::parse_document(pruned_html));
 
     // 2. Adaptive fallback: if pruned search yielded 0 items, re-parse full HTML
-    if content.is_empty() {
+    if content.is_empty() && pruned_html.len() < html_str.len() {
         content = parse_search_document(&Html::parse_document(&html_str));
     }
 
@@ -291,8 +291,8 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
     let html_str = String::from_utf8_lossy(&bytes);
 
     // 1. Try fast path on head slice
+    let pruned_html = prune_head_html(&html_str);
     let id_opt = {
-        let pruned_html = prune_head_html(&html_str);
         let document = Html::parse_document(pruned_html);
 
         document
@@ -306,7 +306,7 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
     // 2. Adaptive fallback to full document if head slice missed it
     let id_str = match id_opt {
         Some(id) if !id.is_empty() => id,
-        _ => {
+        _ if pruned_html.len() < html_str.len() => {
             let full_doc = Html::parse_document(&html_str);
             full_doc
                 .select(&SEL_META_URL)
@@ -316,6 +316,7 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
                 .unwrap_or("")
                 .to_string()
         }
+        _ => String::new(),
     };
 
     if id_str.is_empty() {
