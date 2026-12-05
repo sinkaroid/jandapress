@@ -50,18 +50,22 @@ static SEL_TITLE: LazyLock<Selector> =
 
 pub fn prune_search_html(html: &str) -> &str {
     let end_pos = html
-        .find("<footer")
+        .rfind("class=\"pagination")
+        .or_else(|| html.rfind("class='pagination"))
+        .or_else(|| html.rfind("class=\"page_numbers"))
+        .or_else(|| html.find("id=\"footer-ban-agsy\""))
+        .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
-        .or_else(|| html.rfind("class=\"pagination\""))
-        .or_else(|| html.rfind("class=\"page_numbers\""))
         .unwrap_or(html.len());
     &html[..end_pos]
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
     let end_pos = html
-        .find("id=\"related\"")
+        .find("id=\"footer-ban-agsy\"")
+        .or_else(|| html.find("id=\"similar-content\""))
+        .or_else(|| html.find("id=\"related\""))
         .or_else(|| html.find("class=\"related\""))
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
@@ -113,7 +117,7 @@ fn extract_gallery_id_from_document(document: &Html) -> Option<String> {
     None
 }
 
-fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
+pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
     let title = document
         .select(&SEL_H1)
         .next()
@@ -204,7 +208,7 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
     let res = parse_gallery_document(&document, book_id);
 
     // 2. Adaptive fallback: if pruned parsing failed, re-parse full HTML
-    if res.is_err() {
+    if res.is_err() && pruned_html.len() < html_str.len() {
         let full_doc = Html::parse_document(&html_str);
         return parse_gallery_document(&full_doc, book_id);
     }
@@ -212,7 +216,7 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
     res
 }
 
-fn parse_search_document(document: &Html) -> Vec<ThreehentaiSearchParity> {
+pub(crate) fn parse_search_document(document: &Html) -> Vec<ThreehentaiSearchParity> {
     let mut hrefs = Vec::new();
     let mut titles_clean = Vec::new();
 
@@ -264,7 +268,7 @@ pub async fn scrape_search(
     let mut content = parse_search_document(&Html::parse_document(pruned_html));
 
     // 2. Adaptive fallback: if pruned search yielded 0 items, re-parse full HTML
-    if content.is_empty() {
+    if content.is_empty() && pruned_html.len() < html_str.len() {
         content = parse_search_document(&Html::parse_document(&html_str));
     }
 
@@ -289,24 +293,27 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
     let bytes = janda.fetch_body(&url).await?;
     let html_str = String::from_utf8_lossy(&bytes);
 
-    let book = {
-        // 1. Try fast path
-        let pruned_html = prune_gallery_html(&html_str);
-        let document = Html::parse_document(pruned_html);
-        let book_opt = extract_gallery_id_from_document(&document);
+    let pruned_html = prune_gallery_html(&html_str);
+    let document = Html::parse_document(pruned_html);
 
-        // 2. Fallback to full document if id could not be extracted from pruned slice
-        match book_opt {
-            Some(b) => Ok(b),
-            None => {
-                let full_doc = Html::parse_document(&html_str);
-                extract_gallery_id_from_document(&full_doc).ok_or_else(|| AppError::ScraperError {
-                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "Failed to resolve random gallery id".to_string(),
-                })
-            }
+    if let Some(book) = extract_gallery_id_from_document(&document) {
+        let res = parse_gallery_document(&document, &book);
+        if res.is_ok() || pruned_html.len() == html_str.len() {
+            return res;
         }
-    }?;
+    } else if pruned_html.len() == html_str.len() {
+        return Err(AppError::ScraperError {
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Failed to resolve random gallery id".to_string(),
+        });
+    }
 
-    scrape_get(janda, &book).await
+    // Adaptive fallback: re-parse full HTML only if pruning actually truncated input
+    let full_doc = Html::parse_document(&html_str);
+    let book = extract_gallery_id_from_document(&full_doc).ok_or_else(|| AppError::ScraperError {
+        status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Failed to resolve random gallery id".to_string(),
+    })?;
+
+    parse_gallery_document(&full_doc, &book)
 }

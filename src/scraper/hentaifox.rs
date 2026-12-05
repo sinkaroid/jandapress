@@ -27,31 +27,84 @@ pub struct HentaifoxSearchParity {
 
 // --- Helper Functions ---
 
-pub async fn hentai_fox_predicted_extension(client: &reqwest::Client, url: &str) -> String {
-    match client.head(url).send().await {
-        Ok(res) => {
-            if res.status().is_success() {
-                ".jpg".to_string()
-            } else {
-                ".webp".to_string()
-            }
+pub async fn hentai_fox_predicted_extension(client: &reqwest::Client, base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    for ext in [".jpg", ".webp", ".png"] {
+        let probe_url = format!("{}/1{}", base, ext);
+        if let Ok(res) = client.head(&probe_url).send().await
+            && res.status().is_success()
+        {
+            return ext.to_string();
         }
-        Err(_) => ".webp".to_string(),
+    }
+    ".webp".to_string()
+}
+
+fn map_g_th_code(code: &str) -> Option<&'static str> {
+    match code.trim() {
+        "j" => Some(".jpg"),
+        "w" => Some(".webp"),
+        "p" => Some(".png"),
+        "g" => Some(".gif"),
+        "b" => Some(".bmp"),
+        _ => None,
     }
 }
 
+/// Extract per-page image extensions from HentaiFox's inline `var g_th = $.parseJSON('...')`.
+pub fn extract_g_th_extensions(html: &str) -> HashMap<u32, &'static str> {
+    let mut out = HashMap::new();
+    let Some(marker_pos) = html.find("var g_th") else {
+        return out;
+    };
+
+    let after_marker = &html[marker_pos..];
+    let limit = after_marker.find("</script>").unwrap_or(after_marker.len());
+    let script_slice = &after_marker[..limit];
+
+    let Some(json_start) = script_slice.find('{') else {
+        return out;
+    };
+    let Some(json_rel_end) = script_slice[json_start..].find('}') else {
+        return out;
+    };
+    let json_slice = &script_slice[json_start..=json_start + json_rel_end];
+
+    let Ok(raw_map) = serde_json::from_str::<HashMap<String, String>>(json_slice) else {
+        return out;
+    };
+
+    for (page_str, meta) in raw_map {
+        if let Ok(page_num) = page_str.parse::<u32>()
+            && let Some(code) = meta.split(',').next()
+            && let Some(ext) = map_g_th_code(code)
+        {
+            out.insert(page_num, ext);
+        }
+    }
+
+    out
+}
+
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static SEL_A_BUTTON: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a.g_button").expect("valid selector: a.g_button"));
 static SEL_TAG_BTN: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a.tag_btn").expect("valid selector: a.tag_btn"));
+static SEL_G_THUMB_IMG: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.g_thumb img").expect("valid selector: g_thumb img"));
 static SEL_IMG: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("img").expect("valid selector: img"));
 static SEL_PAGES: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("span.i_text.pages").expect("valid selector: pages"));
 static SEL_INFO_H1: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.info h1").expect("valid selector: info_h1"));
+static SEL_SEARCH_THUMB: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("div.lc_galleries div.thumb")
+        .expect("valid selector: div.lc_galleries div.thumb")
+});
 static SEL_G_TITLE: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("h2.g_title").expect("valid selector: g_title"));
 static SEL_G_CAT: LazyLock<Selector> =
@@ -60,32 +113,53 @@ static SEL_A: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a").expect("valid selector: a"));
 
 pub fn prune_search_html(html: &str) -> &str {
-    // Cut trailing DOM (footer, scripts, trackers) after search results
+    // Cut trailing DOM (pagination, footer, scripts, trackers) after search results
     let end_pos = html
-        .find("<footer")
-        .or_else(|| html.find("id=\"footer\""))
-        .or_else(|| html.rfind("class=\"pagination\""))
-        .or_else(|| html.rfind("class=\"page-nav\""))
-        .unwrap_or(html.len());
-    &html[..end_pos]
-}
-
-pub fn prune_gallery_html(html: &str) -> &str {
-    // Cut trailing DOM after gallery info (related section, footer)
-    let end_pos = html
-        .find("id=\"related\"")
-        .or_else(|| html.find("class=\"related\""))
+        .rfind("class=\"pagination")
+        .or_else(|| html.rfind("class='pagination"))
+        .or_else(|| html.rfind("class=\"page-nav"))
+        .or_else(|| html.find("class=\"tracker\""))
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .unwrap_or(html.len());
     &html[..end_pos]
 }
 
+pub fn prune_gallery_html(html: &str) -> &str {
+    // Cut trailing DOM after gallery info (related galleries, trackers, footer)
+    let end_pos = html
+        .find("class=\"related_galleries\"")
+        .or_else(|| html.find("id=\"related\""))
+        .or_else(|| html.find("class=\"related\""))
+        .or_else(|| html.find("class=\"tracker\""))
+        .or_else(|| html.find("<footer"))
+        .or_else(|| html.find("id=\"footer\""))
+        .unwrap_or(html.len());
+    &html[..end_pos]
+}
+
+fn extract_img_src(el: scraper::ElementRef<'_>) -> Option<&str> {
+    el.value()
+        .attr("data-src")
+        .or_else(|| el.value().attr("src"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("data:"))
+}
+
+fn normalize_base_dir(raw_img: &str) -> String {
+    let without_file = raw_img.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(raw_img);
+    if without_file.starts_with("//") {
+        format!("https:{}", without_file)
+    } else {
+        without_file.to_string()
+    }
+}
+
 // Helper to parse gallery details from parsed document
-fn parse_gallery_document(
+pub(crate) fn parse_gallery_document(
     document: &Html,
     book_id: &str,
-) -> Option<(i64, String, Vec<String>, u32, String, String)> {
+) -> Option<(i64, String, Vec<String>, u32, String)> {
     let id_str = document
         .select(&SEL_A_BUTTON)
         .next()
@@ -106,44 +180,25 @@ fn parse_gallery_document(
         })
         .collect();
 
-    let img_srcs: Vec<String> = document
-        .select(&SEL_IMG)
-        .filter_map(|el| {
-            el.value()
-                .attr("data-src")
-                .or_else(|| el.value().attr("src"))
-                .map(|s| s.to_string())
-        })
-        .collect();
+    // Prefer gallery page thumbnails (div.g_thumb img) so cover.jpg does not hijack extension probing
+    let raw_img = document
+        .select(&SEL_G_THUMB_IMG)
+        .filter_map(extract_img_src)
+        .next()
+        .or_else(|| {
+            let mut fallback_cover = None;
+            for src in document.select(&SEL_IMG).filter_map(extract_img_src) {
+                if !src.contains("/cover.") {
+                    return Some(src);
+                }
+                if fallback_cover.is_none() {
+                    fallback_cover = Some(src);
+                }
+            }
+            fallback_cover
+        })?;
 
-    if img_srcs.is_empty() {
-        return None;
-    }
-
-    let raw_img = &img_srcs[0];
-    let mut img1_clean = raw_img.clone();
-    if let Some(pos) = img1_clean.rfind('/') {
-        let suffix = &img1_clean[pos..];
-        if suffix.chars().skip(1).all(|c| c.is_ascii_digit()) {
-            img1_clean = img1_clean[..pos].to_string();
-        }
-    }
-
-    let ext_predict = if img1_clean.starts_with("//") {
-        format!("https:{}", img1_clean.replace("t.", "."))
-    } else {
-        img1_clean.replace("t.", ".")
-    };
-
-    let parameter_img2 = if raw_img.starts_with("//") {
-        let parts: Vec<&str> = raw_img.split('/').collect();
-        let limit = std::cmp::min(parts.len(), 5);
-        format!("https:{}", parts[..limit].join("/"))
-    } else {
-        let parts: Vec<&str> = raw_img.split('/').collect();
-        let limit = std::cmp::min(parts.len(), 5);
-        parts[..limit].join("/")
-    };
+    let parameter_img2 = normalize_base_dir(raw_img);
 
     let page_count_str = document
         .select(&SEL_PAGES)
@@ -160,47 +215,44 @@ fn parse_gallery_document(
         .map(|el| el.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
-    Some((id, title, tags, page_count, ext_predict, parameter_img2))
+    Some((id, title, tags, page_count, parameter_img2))
 }
 
-fn parse_search_document(document: &Html) -> Vec<HentaifoxSearchParity> {
-    let titles: Vec<String> = document
-        .select(&SEL_G_TITLE)
-        .map(|el| el.text().collect::<String>().trim().to_string())
-        .collect();
-
-    let links: Vec<String> = document
-        .select(&SEL_G_TITLE)
-        .filter_map(|el| el.select(&SEL_A).next())
-        .filter_map(|a| {
-            a.value()
-                .attr("href")
-                .and_then(|h| h.split('/').nth(2).map(|s| s.to_string()))
-        })
-        .collect();
-
-    let categories: Vec<String> = document
-        .select(&SEL_G_CAT)
-        .filter_map(|el| el.select(&SEL_A).next())
-        .filter_map(|a| {
-            a.value()
-                .attr("href")
-                .and_then(|h| h.split('/').nth(2).map(|s| s.to_string()))
-        })
-        .collect();
-
+pub(crate) fn parse_search_document(document: &Html) -> Vec<HentaifoxSearchParity> {
     let mut content = Vec::new();
-    for (i, title) in titles.iter().enumerate() {
-        let link_id = links.get(i).cloned().unwrap_or_default();
+    for card in document.select(&SEL_SEARCH_THUMB) {
+        let Some(title_el) = card.select(&SEL_G_TITLE).next() else {
+            continue;
+        };
+        let title = title_el.text().collect::<String>().trim().to_string();
+        let Some(link_id) = title_el
+            .select(&SEL_A)
+            .next()
+            .and_then(|a| a.value().attr("href"))
+            .and_then(|h| h.split('/').nth(2))
+        else {
+            continue;
+        };
         let id = link_id.parse::<i64>().unwrap_or(0);
-        let category = categories.get(i).cloned().unwrap_or_default();
+        if id <= 0 || title.is_empty() {
+            continue;
+        }
+
+        let category = card
+            .select(&SEL_G_CAT)
+            .next()
+            .and_then(|el| el.select(&SEL_A).next())
+            .and_then(|a| a.value().attr("href"))
+            .and_then(|h| h.split('/').nth(2))
+            .unwrap_or("")
+            .to_string();
 
         if category.is_empty() {
             continue;
         }
 
         content.push(HentaifoxSearchParity {
-            title: title.clone(),
+            title,
             id,
             language: "Translated".to_string(),
             category,
@@ -212,24 +264,30 @@ fn parse_search_document(document: &Html) -> Vec<HentaifoxSearchParity> {
 
 // --- Scraper Implementation ---
 
-pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppError> {
-    let url = format!("{}/gallery/{}/", HENTAIFOX_URL, book_id);
-    let bytes = janda.fetch_body(&url).await?;
-    let html_str = String::from_utf8_lossy(&bytes);
+async fn build_gallery_response(
+    janda: &JandaPress,
+    html_str: &str,
+    fallback_book_id: &str,
+    require_resolved_id: bool,
+) -> Result<Value, AppError> {
+    // Extract per-page extensions from inline g_th before pruning cuts trailing scripts
+    let page_exts = extract_g_th_extensions(html_str);
 
     // Fast path: Pruned DOM with fallback in isolated scope to guarantee Html is dropped before await
-    let (id, title, tags, page_count, ext_predict, parameter_img2) = {
-        let pruned = prune_gallery_html(&html_str);
+    let (id, title, tags, parsed_page_count, parameter_img2) = {
+        let pruned = prune_gallery_html(html_str);
         let doc = Html::parse_document(pruned);
-        let parsed_opt = parse_gallery_document(&doc, book_id);
+        let parsed_opt = parse_gallery_document(&doc, fallback_book_id);
 
         match parsed_opt {
             Some(res) => Ok(res),
             None if pruned.len() < html_str.len() => {
-                let full_doc = Html::parse_document(&html_str);
-                parse_gallery_document(&full_doc, book_id).ok_or_else(|| AppError::ScraperError {
-                    status: axum::http::StatusCode::NOT_FOUND,
-                    message: "No images found".to_string(),
+                let full_doc = Html::parse_document(html_str);
+                parse_gallery_document(&full_doc, fallback_book_id).ok_or_else(|| {
+                    AppError::ScraperError {
+                        status: axum::http::StatusCode::NOT_FOUND,
+                        message: "No images found".to_string(),
+                    }
                 })
             }
             None => Err(AppError::ScraperError {
@@ -239,11 +297,37 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
         }
     }?;
 
-    let extension_img = hentai_fox_predicted_extension(&janda.client, &ext_predict).await;
+    if require_resolved_id && id <= 0 {
+        return Err(AppError::ScraperError {
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Failed to resolve random gallery id".to_string(),
+        });
+    }
 
-    let mut image = Vec::new();
-    for i in 0..page_count {
-        image.push(format!("{}/{}{}", parameter_img2, i + 1, extension_img));
+    let page_count = if parsed_page_count > 0 {
+        parsed_page_count
+    } else {
+        page_exts.len() as u32
+    };
+
+    let extension_img = if !page_exts.is_empty() {
+        page_exts
+            .get(&1)
+            .copied()
+            .or_else(|| page_exts.values().next().copied())
+            .unwrap_or(".jpg")
+            .to_string()
+    } else {
+        hentai_fox_predicted_extension(&janda.client, &parameter_img2).await
+    };
+
+    let mut image = Vec::with_capacity(page_count as usize);
+    for i in 1..=page_count {
+        let ext = page_exts
+            .get(&i)
+            .copied()
+            .unwrap_or(extension_img.as_str());
+        image.push(format!("{}/{}{}", parameter_img2, i, ext));
     }
 
     let data_parity = HentaifoxGetParity {
@@ -260,6 +344,13 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
         "data": data_parity,
         "source": format!("{}/gallery/{}/", HENTAIFOX_URL, id)
     }))
+}
+
+pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppError> {
+    let url = format!("{}/gallery/{}/", HENTAIFOX_URL, book_id);
+    let bytes = janda.fetch_body(&url).await?;
+    let html_str = String::from_utf8_lossy(&bytes);
+    build_gallery_response(janda, &html_str, book_id, false).await
 }
 
 pub async fn scrape_search(
@@ -309,44 +400,5 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
     let url = format!("{}/random", HENTAIFOX_URL);
     let bytes = janda.fetch_body(&url).await?;
     let html_str = String::from_utf8_lossy(&bytes);
-
-    let id_str = {
-        let resolve_id = |doc: &Html| -> String {
-            doc.select(&SEL_A_BUTTON)
-                .next()
-                .and_then(|el| el.value().attr("href"))
-                .and_then(|h| h.split('/').nth(2))
-                .unwrap_or("")
-                .to_string()
-        };
-
-        let pruned = prune_gallery_html(&html_str);
-        let doc = Html::parse_document(pruned);
-        let mut id = resolve_id(&doc);
-
-        // Adaptive fallback
-        if id.is_empty() && pruned.len() < html_str.len() {
-            let full_doc = Html::parse_document(&html_str);
-            id = resolve_id(&full_doc);
-        }
-        id
-    };
-
-    if id_str.is_empty() {
-        return Err(AppError::ScraperError {
-            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Failed to resolve random gallery id".to_string(),
-        });
-    }
-
-    let mut get_result = scrape_get(janda, &id_str).await?;
-
-    if let Some(obj) = get_result.as_object_mut() {
-        obj.insert(
-            "source".to_string(),
-            json!(format!("{}/gallery/{}/", HENTAIFOX_URL, id_str)),
-        );
-    }
-
-    Ok(get_result)
+    build_gallery_response(janda, &html_str, "", true).await
 }

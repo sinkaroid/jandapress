@@ -48,12 +48,13 @@ static SEL_A: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a").expect("valid selector: a"));
 
 pub fn prune_search_html(html: &str) -> &str {
-    // Cut trailing DOM (footer, scripts, trackers) after search results
+    // Cut trailing DOM (pagination, footer, scripts, trackers) after search results
     let end_pos = html
-        .find("<footer")
+        .rfind("class=\"pagination")
+        .or_else(|| html.rfind("class='pagination"))
+        .or_else(|| html.rfind("class=\"page-nav"))
+        .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
-        .or_else(|| html.rfind("class=\"pagination\""))
-        .or_else(|| html.rfind("class=\"page-nav\""))
         .unwrap_or(html.len());
     &html[..end_pos]
 }
@@ -69,7 +70,10 @@ pub fn prune_gallery_html(html: &str) -> &str {
     &html[..end_pos]
 }
 
-fn parse_get_document(document: &Html, fallback_book_id: &str) -> Option<AsmhentaiGetParity> {
+pub(crate) fn parse_get_document(
+    document: &Html,
+    fallback_book_id: &str,
+) -> Option<AsmhentaiGetParity> {
     let actual_id_path = document
         .select(&SEL_COVER_A)
         .next()
@@ -164,7 +168,7 @@ fn parse_get_document(document: &Html, fallback_book_id: &str) -> Option<Asmhent
     })
 }
 
-fn parse_search_document(document: &Html) -> Vec<AsmhentaiSearchParity> {
+pub(crate) fn parse_search_document(document: &Html) -> Vec<AsmhentaiSearchParity> {
     let mut content = Vec::new();
 
     for el in document.select(&SEL_IMAGE_DIV) {

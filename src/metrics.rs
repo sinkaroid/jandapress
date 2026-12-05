@@ -28,7 +28,8 @@ pub static METRICS_DISK_WRITE: AtomicU64 = AtomicU64::new(0);
 pub static SYSTEM_TOTAL_MEM: AtomicU64 = AtomicU64::new(0);
 pub static SYSTEM_USED_MEM: AtomicU64 = AtomicU64::new(0);
 
-pub fn init_metrics() {
+pub fn init_metrics(malloc_trim: bool) {
+    let _ = malloc_trim;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -62,10 +63,13 @@ pub fn init_metrics() {
                 METRICS_LAG.store(lag_micros, Ordering::Relaxed);
             });
 
-            // 1b. Linux glibc heap trimming: release unused pages back to the OS
+            // 1b. Opt-in Linux glibc heap trimming: release unused pages back to the OS
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            unsafe {
-                libc::malloc_trim(0);
+            if malloc_trim {
+                let _ = tokio::task::spawn_blocking(|| unsafe {
+                    libc::malloc_trim(0);
+                })
+                .await;
             }
 
             // Refresh process & system memory stats (only current process)

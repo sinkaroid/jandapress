@@ -216,6 +216,46 @@ static OPENAPI_SPEC: LazyLock<Value> = LazyLock::new(|| {
             "responses": { "200": { "description": "Success" } }
           }
         },
+        "/hitomi/get": {
+          "get": {
+            "summary": "Get hitomi gallery with proxied image URLs",
+            "operationId": "hitomiGet",
+            "parameters": [
+              { "name": "book", "in": "query", "required": true, "schema": { "type": "string" } }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/hitomi/search": {
+          "get": {
+            "summary": "Search hitomi galleries (.nozomi tags/language/popular or B-tree keywords)",
+            "operationId": "hitomiSearch",
+            "parameters": [
+              { "name": "key", "in": "query", "required": true, "schema": { "type": "string" } },
+              { "name": "page", "in": "query", "required": false, "schema": { "type": "string" } },
+              { "name": "sort", "in": "query", "required": false, "schema": { "type": "string" } }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/hitomi/random": {
+          "get": {
+            "summary": "Get random hitomi gallery",
+            "operationId": "hitomiRandom",
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/hitomi/image/{book}/{file}": {
+          "get": {
+            "summary": "Stream proxied hitomi gallery image (.webp or .avif)",
+            "operationId": "hitomiImageProxy",
+            "parameters": [
+              { "name": "book", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "file", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "responses": { "200": { "description": "Image stream" } }
+          }
+        },
         "/g/{id}": {
           "get": {
             "summary": "Redirect to nhentai gallery",

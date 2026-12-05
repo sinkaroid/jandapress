@@ -207,7 +207,7 @@ pub async fn scrape_search(janda: &JandaPress, key: &str) -> Result<Value, AppEr
     let mut content = parse_search_document(&Html::parse_document(pruned_html));
 
     // 2. Adaptive fallback: if pruned search yielded 0 items, re-parse full HTML
-    if content.is_empty() {
+    if content.is_empty() && pruned_html.len() < html_str.len() {
         content = parse_search_document(&Html::parse_document(&html_str));
     }
 

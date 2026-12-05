@@ -1,6 +1,6 @@
 [package]
 name = "jandapress"
-version = "10.7.0"
+version = "10.7.1"
 edition = "2024"
 rust-version = "1.96.0"
 
@@ -8,21 +8,19 @@ rust-version = "1.96.0"
 # Async Runtime & Web Server
 tokio = { version = "1.43", features = ["full"] }
 axum = { version = "0.8", features = ["macros"] }
-tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace", "timeout"] }
+tower-http = { version = "0.7", features = ["cors"] }
 
-# Serialization & Validation
+# Serialization & Utilities
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-validator = { version = "0.19", features = ["derive"] }
 dotenvy = "0.15"
 dashmap = "6.0"
 chrono = "0.4"
-futures = "0.3"
 
 # Scraping & HTTP Clients
-reqwest = { version = "0.13", features = ["json", "gzip", "deflate"] }
+reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "stream"] }
 scraper = "0.27"
+sha2 = "0.10"
 
 # Caching
 moka = { version = "0.12", features = ["future"] } # bounded in-memory cache

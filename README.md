@@ -37,7 +37,7 @@ The motivation behind this project is to provide, accessible and actionable data
     - [Status response](#status-response)
   - [Pronunciation](#Pronunciation)
   - [Timeline](#timeline)
-    - [The Third Ascension](#third-ascension--rust-axum)
+    - [The Third Ascension](#third-ascension--rust-axum--scraper)
   - [Legal](#legal)
   - [Microservices](#microservices)
 
@@ -49,7 +49,7 @@ As a result, they often need to implement their own scraping logic, build multip
 
 ## The solution
 
-<a href="https://github.com/sinkaroid/jandapress/wiki/Routing"><img src="resources/project/images/jandapressflow_1.png" width="800"></a>
+<a href="https://github.com/sinkaroid/jandapress/wiki/Routing"><img src="resources/project/images/jandapressflow_1.webp" width="800"></a>
 
 Jandapress acts as a unified data gateway and abstraction layer across fragmented doujin platforms. By normalizing disparate upstream sources into a single, cohesive REST and GraphQL interface, developers can bypass custom scraping pipelines and brittle integration maintenance entirely.
 
@@ -62,6 +62,7 @@ Some tests may fail in CI environments because certain doujin websites restrict 
 | Site            | Status                                                                                                                                                                              | Get | Search | Random |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- | ------ | ------ |
 | `nhentai`       | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
+| `hitomi`        | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `pururin`       | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `hentaifox`     | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `hentai2read`   | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ❌     |
@@ -84,6 +85,7 @@ Some tests may fail in CI environments because certain doujin websites restrict 
 </table>
 
 To handle several requests, You also need [Redis](https://redis.io/) for persistent caching:
+
 - You can use `docker pull ghcr.io/sinkaroid/jandapress-redis:latest` for full control.
 - If just small usage or experimenting, You can get [redis.io/try-free](https://redis.io/try-free/) for demo and free tier available on [Redis Labs](https://redislabs.com/).
 
@@ -129,6 +131,29 @@ docker run -d \
   ghcr.io/sinkaroid/jandapress:latest
 ```
 
+#### With tuning (Adjust your demand)
+
+> [!IMPORTANT]
+>
+> Optional low-memory tuning flags (omitted by default so Tokio and glibc keep native defaults, see [.env.schema](./.env.schema))
+
+```bash
+docker run -d \
+  --name=jandapress \
+  --restart unless-stopped \
+  -p 8066:3000 \
+  -e REDIS_URL='redis://default:somenicepassword@redis-666.c10.us-east-6-6.ec666.cloud.redislabs.com:1337' \
+  -e EXPIRE_CACHE='1' \
+  -e NHENTAI_API_KEY='some_nice_key' \
+  -e TOKIO_WORKER_THREADS='2' \
+  -e MALLOC_ARENA_MAX='2' \
+  -e MALLOC_MMAP_THRESHOLD_='131072' \
+  -e MALLOC_TRIM_THRESHOLD_='131072' \
+  -e MALLOC_TOP_PAD_='65536' \
+  -e MALLOC_TRIM='true' \
+  ghcr.io/sinkaroid/jandapress:latest
+```
+
 ### Redis (Docker or Podman)
 
 Dedicated lightweight Redis image configured for `jandapress`:
@@ -142,6 +167,7 @@ docker run -d \
 ```
 
 Connect your `jandapress` container or local instance using the default password:
+
 ```env
 REDIS_URL='redis://default:jandapress@localhost:6379'
 ```
@@ -276,6 +302,33 @@ The missing piece of nhentai - https://sinkaroid.github.io/jandapress/#GET/nhent
     - http://localhost:3000/nhentai/search?key=futanari&page=2&sort=popular-today
     - http://localhost:3000/nhentai/related?book=577774
     - http://localhost:3000/nhentai/random
+
+### Hitomi
+
+The missing piece of hitomi - https://sinkaroid.github.io/jandapress/#GET/hitomi
+
+- `/hitomi` : hitomi api
+  - **get**, takes parameters : `book`
+  - **search**, takes parameters : `key`, `?page`, `?sort` (supports free-text `galleriesindex` B-tree keywords and `.nozomi` filters such as `all`, `language:japanese`, `female:bbw`, `popular:year`)
+  - **random**
+  - **image**, streaming proxy (`/hitomi/image/{book}/{file}`): serves proxied `.webp` / `.avif` assets with upstream `Referer` injection (excluded from the 50 req/15m rate limiter)
+  - <u>sort parameters on search</u>
+    - "date", "published", "popular", "popular-today", "popular-week", "popular-month"
+  - Example
+    - http://localhost:3000/hitomi/get?book=4381173
+    - http://localhost:3000/hitomi/search?key=elf
+    - http://localhost:3000/hitomi/search?key=female:bbw&page=2&sort=popular-week
+    - http://localhost:3000/hitomi/random
+    - http://localhost:3000/hitomi/image/4381173/1.webp
+
+#### HitomiResolver
+
+Hitomi gallery URLs often contain category paths (`/doujinshi/`, `/cg/`, `/manga/`, `/gamecg/`, `/imageset/`) along with multi-language _percent-encoded_ slugs such as:
+
+- `https://hitomi.la/doujinshi/fate-rewrite-...-%ED%95%9C%EA%B5%AD%EC%96%B4-3831620.html`
+- `https://hitomi.la/cg/ishtar-night-raid-%E6%97%A5%E6%9C%AC%E8%AA%9E-4348921.html`
+
+All of these paths and categories always **resolve by gallery ID** through `galleries/{id}.js` and the canonical URL `https://hitomi.la/galleries/{id}.html`. You do not need to parse the category or the long slug—just take the trailing numeric ID before `.html` (e.g., `3831620` or `4348921`) and pass it to `/hitomi/get?book={id}`.
 
 ### Pururin
 
