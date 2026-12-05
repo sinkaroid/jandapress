@@ -103,17 +103,21 @@ static SEL_CARD_IMG: LazyLock<Selector> =
 
 pub fn prune_search_html(html: &str) -> &str {
     let end_pos = html
-        .find("<footer")
+        .rfind("class=\"pagination")
+        .or_else(|| html.rfind("class='pagination"))
+        .or_else(|| html.find("class=\"row footer\""))
+        .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
-        .or_else(|| html.rfind("class=\"pagination\""))
         .unwrap_or(html.len());
     &html[..end_pos]
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
     let end_pos = html
-        .find("<footer")
+        .find("id=\"g-edit-modal\"")
+        .or_else(|| html.find("class=\"gallery-preview\""))
+        .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
         .unwrap_or(html.len());
@@ -130,7 +134,7 @@ pub fn prune_head_html(html: &str) -> &str {
 
 // --- Scraper Implementation ---
 
-fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
+pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
     let title = document
         .select(&SEL_META_TITLE)
         .next()
@@ -214,7 +218,7 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
     res
 }
 
-fn parse_search_document(document: &Html) -> Vec<PururinSearchParity> {
+pub(crate) fn parse_search_document(document: &Html) -> Vec<PururinSearchParity> {
     let covers: Vec<String> = document
         .select(&SEL_CARD_IMG)
         .filter_map(|el| el.value().attr("src").map(|s| s.to_string()))

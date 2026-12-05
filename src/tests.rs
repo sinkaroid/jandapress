@@ -3,7 +3,8 @@ mod tests {
     use crate::config::Config;
     use crate::jandapress::JandaPress;
     use crate::scraper::{
-        asmhentai, hentai2read, hentaifox, nhentai, pururin, simply_hentai, threehentai,
+        ASMHENTAI_URL, HENTAIFOX_URL, PURURIN_URL, THREEHENTAI_URL, asmhentai, hentai2read,
+        hentaifox, nhentai, pururin, simply_hentai, threehentai,
     };
 
     fn get_test_janda() -> JandaPress {
@@ -203,196 +204,196 @@ mod tests {
         assert_eq!(res["version"], env!("CARGO_PKG_VERSION"));
     }
 
-    #[test]
-    fn test_hentaifox_real_dom_structure_and_pruning() {
-        let real_gallery_html = r#"
-        <!DOCTYPE html><html><head><title>Onanie dake nara Daijoubu - HentaiFox</title></head>
-        <body>
-            <div class="gallery_right">
-                <div class="info">
-                    <h1>Onanie dake nara Daijoubu</h1>
-                </div>
-                <div class="gallery_thumb">
-                    <img src="//i.hentaifox.com/001/1t.jpg" data-src="//i.hentaifox.com/001/1t.jpg" />
-                </div>
-                <span class="i_text pages">Pages: 25</span>
-                <div class="buttons">
-                    <a class="g_button" href="/gallery/59026/">View</a>
-                    <a class="tag_btn" href="/tag/futanari/">Futanari <span>123</span></a>
-                    <a class="tag_btn" href="/tag/stockings/">Stockings <span>456</span></a>
-                </div>
-            </div>
-            <div id="related">
-                <div class="thumb"><a href="/gallery/99999/">Related Manga</a></div>
-            </div>
-            <footer id="footer">
-                <div class="tracker-scripts">Third party ads & trackers</div>
-            </footer>
-        </body></html>
-        "#;
+    #[tokio::test]
+    async fn test_hentaifox_real_dom_structure_and_pruning() {
+        let janda = get_test_janda();
+        let gallery_bytes = janda
+            .fetch_body(&format!("{}/gallery/179038/", HENTAIFOX_URL))
+            .await
+            .expect("fetch hentaifox gallery");
+        let raw_gallery = String::from_utf8_lossy(&gallery_bytes);
+        let pruned_gallery = hentaifox::prune_gallery_html(&raw_gallery);
 
-        let pruned = hentaifox::prune_gallery_html(real_gallery_html);
-        assert!(pruned.contains("Onanie dake nara Daijoubu"));
-        assert!(pruned.contains("href=\"/gallery/59026/\""));
-        assert!(pruned.contains("Futanari"));
-        assert!(pruned.contains("//i.hentaifox.com/001/1t.jpg"));
-        assert!(!pruned.contains("Related Manga"));
-        assert!(!pruned.contains("Third party ads & trackers"));
+        // Negative invariants: heavy trailing sections severed
+        assert!(pruned_gallery.len() < raw_gallery.len());
+        assert!(!pruned_gallery.contains("Related Galleries"));
+        assert!(!pruned_gallery.contains("reader.min.js"));
 
-        let real_search_html = r#"
-        <!DOCTYPE html><html><body>
-            <div class="lc_galleries">
-                <div class="thumb">
-                    <div class="inner_thumb">
-                        <h2 class="g_title"><a href="/gallery/59026/">Onanie dake nara Daijoubu</a></h2>
-                        <h3 class="g_cat"><a href="/category/manga/">Manga</a></h3>
-                    </div>
-                </div>
-            </div>
-            <div class="pagination">
-                <span class="current">1</span>
-                <a href="/search/?q=futanari&page=2">2</a>
-            </div>
-            <footer id="footer">Trackers</footer>
-        </body></html>
-        "#;
+        // Positive invariants: gallery parsed by production selectors & g_th extracted
+        let doc = scraper::Html::parse_document(pruned_gallery);
+        let (id, title, tags, page_count, base_dir) =
+            hentaifox::parse_gallery_document(&doc, "179038").expect("gallery should parse");
+        assert_eq!(id, 179038);
+        assert_eq!(title, "Futanari no Elf");
+        assert!(!tags.is_empty());
+        assert_eq!(page_count, 503);
+        assert!(base_dir.starts_with("https://"));
+        assert!(!base_dir.contains("cover"));
 
-        let pruned_search = hentaifox::prune_search_html(real_search_html);
-        assert!(pruned_search.contains("Onanie dake nara Daijoubu"));
-        assert!(pruned_search.contains("/category/manga/"));
-        assert!(!pruned_search.contains("Trackers"));
+        let exts = hentaifox::extract_g_th_extensions(&raw_gallery);
+        assert_eq!(exts.len(), 503);
+        assert_eq!(exts.get(&1).copied(), Some(".webp"));
+        assert_eq!(exts.get(&67).copied(), Some(".webp"));
+        assert_eq!(exts.get(&503).copied(), Some(".webp"));
+
+        let search_bytes = janda
+            .fetch_body(&format!("{}/search/?q=elf&sort=latest&page=1", HENTAIFOX_URL))
+            .await
+            .expect("fetch hentaifox search");
+        let raw_search = String::from_utf8_lossy(&search_bytes);
+        let pruned_search = hentaifox::prune_search_html(&raw_search);
+        assert!(pruned_search.len() < raw_search.len());
+        assert!(!pruned_search.contains("class='pagination'"));
+        assert!(!pruned_search.contains("reader.min.js"));
+
+        let search_doc = scraper::Html::parse_document(pruned_search);
+        let parsed_search = hentaifox::parse_search_document(&search_doc);
+        assert!(!parsed_search.is_empty());
+        assert!(
+            parsed_search
+                .iter()
+                .all(|r| r.id > 0 && !r.title.is_empty() && !r.category.is_empty())
+        );
+
+        // Resilience invariant: removing first card's h3.g_cat must not shift next card's category
+        if parsed_search.len() >= 2
+            && let Some(cat_start) = raw_search.find("<h3 class=\"g_cat\">")
+            && let Some(cat_end) = raw_search[cat_start..].find("</h3>")
+        {
+            let second_id = parsed_search[1].id;
+            let second_cat = parsed_search[1].category.clone();
+            let mut mutated = raw_search.to_string();
+            mutated.replace_range(cat_start..cat_start + cat_end + 5, "");
+            let shifted_doc =
+                scraper::Html::parse_document(hentaifox::prune_search_html(&mutated));
+            let shifted_results = hentaifox::parse_search_document(&shifted_doc);
+            assert_eq!(shifted_results.len(), parsed_search.len() - 1);
+            assert_eq!(shifted_results[0].id, second_id);
+            assert_eq!(shifted_results[0].category, second_cat);
+        }
     }
 
-    #[test]
-    fn test_asmhentai_real_dom_structure_and_pruning() {
-        let real_gallery_html = r#"
-        <!DOCTYPE html><html><body>
-            <div class="cover">
-                <a href="/gallery/308830/"><img data-src="//images.asmhentai.com/001/cover.jpg" /></a>
-            </div>
-            <div class="info">
-                <h1>Sample AsmHentai Manga</h1>
-                <div class="tags">
-                    <span class="badge tag"><a href="/tag/milf/">Milf (50)</a></span>
-                </div>
-                <div class="pages">
-                    <input id="t_pages" value="28" />
-                    <h3>Uploaded: 2024-01-01</h3>
-                    <div>28 Pages</div>
-                </div>
-            </div>
-            <div id="related">Recommendation Carousel</div>
-            <footer id="footer">Footer</footer>
-        </body></html>
-        "#;
+    #[tokio::test]
+    async fn test_asmhentai_real_dom_structure_and_pruning() {
+        let janda = get_test_janda();
+        let gallery_bytes = janda
+            .fetch_body(&format!("{}/g/308830/", ASMHENTAI_URL))
+            .await
+            .expect("fetch asmhentai gallery");
+        let raw_gallery = String::from_utf8_lossy(&gallery_bytes);
+        let pruned_gallery = asmhentai::prune_gallery_html(&raw_gallery);
 
-        let pruned = asmhentai::prune_gallery_html(real_gallery_html);
-        assert!(pruned.contains("Sample AsmHentai Manga"));
-        assert!(pruned.contains("/gallery/308830/"));
-        assert!(pruned.contains("value=\"28\""));
-        assert!(!pruned.contains("Recommendation Carousel"));
+        assert!(pruned_gallery.len() < raw_gallery.len());
+        assert!(!pruned_gallery.contains("class=\"related\""));
 
-        let real_search_html = r#"
-        <!DOCTYPE html><html><body>
-            <div class="content">
-                <div class="image">
-                    <a href="/g/308830/"><img alt="Search Card Result" src="//images.asmhentai.com/001/cover.jpg" /></a>
-                </div>
-            </div>
-            <div class="pagination"><a class="page" href="/search/?q=test&page=2">2</a></div>
-            <footer id="footer">Footer</footer>
-        </body></html>
-        "#;
+        let doc = scraper::Html::parse_document(pruned_gallery);
+        let parsed =
+            asmhentai::parse_get_document(&doc, "308830").expect("asmhentai gallery should parse");
+        assert_eq!(parsed.id, 308830);
+        assert!(!parsed.title.is_empty());
+        assert!(parsed.total > 0);
+        assert!(!parsed.tags.is_empty());
+        assert!(!parsed.image.is_empty());
 
-        let pruned_search = asmhentai::prune_search_html(real_search_html);
-        assert!(pruned_search.contains("Search Card Result"));
-        assert!(pruned_search.contains("/g/308830/"));
-        assert!(!pruned_search.contains("<footer"));
+        let search_bytes = janda
+            .fetch_body(&format!("{}/search/?q=elf&page=1", ASMHENTAI_URL))
+            .await
+            .expect("fetch asmhentai search");
+        let raw_search = String::from_utf8_lossy(&search_bytes);
+        let pruned_search = asmhentai::prune_search_html(&raw_search);
+        assert!(pruned_search.len() < raw_search.len());
+        assert!(!pruned_search.contains("class='pagination'"));
+
+        let search_doc = scraper::Html::parse_document(pruned_search);
+        let results = asmhentai::parse_search_document(&search_doc);
+        assert!(!results.is_empty());
+        assert!(results.iter().all(|r| r.id > 0 && !r.title.is_empty()));
     }
 
-    #[test]
-    fn test_threehentai_real_dom_structure_and_pruning() {
-        let real_gallery_html = r#"
-        <!DOCTYPE html><html><head>
-            <link rel="canonical" href="http://3hentai.net/d/608979" />
-        </head><body>
-            <div class="main-cover">
-                <a href="/d/608979"><img src="//3hentai.net/images/608979/cover.jpg" /></a>
-            </div>
-            <h1>Sample 3Hentai Title</h1>
-            <div class="tag-container">
-                <span class="filter-elem"><a href="/tag/yuri">yuri</a></span>
-            </div>
-            <div class="single-thumb-col">
-                <img data-src="//3hentai.net/images/608979/1.jpg" />
-            </div>
-            <time datetime="2024-01-01">2024-01-01</time>
-            <div id="related">Related Doujins</div>
-            <footer>Site footer</footer>
-        </body></html>
-        "#;
+    #[tokio::test]
+    async fn test_threehentai_real_dom_structure_and_pruning() {
+        let janda = get_test_janda();
+        let gallery_bytes = janda
+            .fetch_body(&format!("{}/d/608979", THREEHENTAI_URL))
+            .await
+            .expect("fetch 3hentai gallery");
+        let raw_gallery = String::from_utf8_lossy(&gallery_bytes);
+        let pruned_gallery = threehentai::prune_gallery_html(&raw_gallery);
 
-        let pruned = threehentai::prune_gallery_html(real_gallery_html);
-        assert!(pruned.contains("Sample 3Hentai Title"));
-        assert!(pruned.contains("http://3hentai.net/d/608979"));
-        assert!(pruned.contains("//3hentai.net/images/608979/1.jpg"));
-        assert!(!pruned.contains("Related Doujins"));
+        assert!(pruned_gallery.len() < raw_gallery.len());
+        assert!(!pruned_gallery.contains("id=\"similar-content\""));
 
-        let real_search_html = r#"
-        <!DOCTYPE html><html><body>
-            <div class="doujin">
-                <a href="http://3hentai.net/d/608979"><div class="title">Doujin Title In Grid</div></a>
-            </div>
-            <div class="pagination"><a href="/search?q=test&page=2">2</a></div>
-            <footer>Footer</footer>
-        </body></html>
-        "#;
+        let doc = scraper::Html::parse_document(pruned_gallery);
+        let parsed = threehentai::parse_gallery_document(&doc, "608979")
+            .expect("3hentai gallery should parse");
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["data"]["id"], 608979);
+        assert!(
+            !parsed["data"]["image"]
+                .as_array()
+                .expect("image array")
+                .is_empty()
+        );
 
-        let pruned_search = threehentai::prune_search_html(real_search_html);
-        assert!(pruned_search.contains("Doujin Title In Grid"));
-        assert!(!pruned_search.contains("<footer>Footer</footer>"));
+        let search_bytes = janda
+            .fetch_body(&format!("{}/search?q=elf&page=1&sort=recent", THREEHENTAI_URL))
+            .await
+            .expect("fetch 3hentai search");
+        let raw_search = String::from_utf8_lossy(&search_bytes);
+        let pruned_search = threehentai::prune_search_html(&raw_search);
+        assert!(pruned_search.len() < raw_search.len());
+        assert!(!pruned_search.contains("class=\"pagination"));
+        assert!(!pruned_search.contains("footer-ban-agsy"));
+
+        let search_doc = scraper::Html::parse_document(pruned_search);
+        let results = threehentai::parse_search_document(&search_doc);
+        assert!(!results.is_empty());
+        assert!(results.iter().all(|r| r.id > 0 && !r.title.is_empty()));
     }
 
-    #[test]
-    fn test_pururin_real_dom_structure_and_pruning() {
-        let real_gallery_html = r#"
-        <!DOCTYPE html><html><head>
-            <meta property="og:title" content="Real Pururin Manga" />
-            <meta property="og:image" content="https://pururin.me/assets/images/data/47226/cover.jpg" />
-            <meta property="og:url" content="https://pururin.me/gallery/47226/sample" />
-        </head><body>
-            <div class="content-wrapper">
-                <span itemprop="numberOfPages">32</span>
-                <ul class="list-inline"><li><a href="/tags/1">Milf</a></li></ul>
-            </div>
-            <div class="related-wrapper">Related section</div>
-            <footer>Footer</footer>
-        </body></html>
-        "#;
+    #[tokio::test]
+    async fn test_pururin_real_dom_structure_and_pruning() {
+        let janda = get_test_janda();
+        let gallery_bytes = janda
+            .fetch_body(&format!("{}/gallery/47226/janda", PURURIN_URL))
+            .await
+            .expect("fetch pururin gallery");
+        let raw_gallery = String::from_utf8_lossy(&gallery_bytes);
+        let pruned_gallery = pururin::prune_gallery_html(&raw_gallery);
 
-        let pruned = pururin::prune_gallery_html(real_gallery_html);
-        assert!(pruned.contains("Real Pururin Manga"));
-        assert!(pruned.contains("https://pururin.me/gallery/47226/sample"));
-        assert!(!pruned.contains("<footer>"));
+        assert!(pruned_gallery.len() < raw_gallery.len());
+        assert!(!pruned_gallery.contains("id=\"g-edit-modal\""));
 
-        let real_search_html = r#"
-        <!DOCTYPE html><html><body>
-            <div class="card card-gallery">
-                <a class="card-img-top" href="/gallery/47226/sample">
-                    <img class="card-img-top" alt="Pururin Search Result" src="https://pururin.me/assets/images/data/47226/cover.jpg" />
-                </a>
-                <div class="info">
-                    <a href="/gallery/47226/sample">Pururin Search Result</a>
-                    <ul class="list-inline"><li>English</li><li>20 Pages</li></ul>
-                </div>
-            </div>
-            <div class="page-nav"><a href="/search?q=test&page=2">2</a></div>
-            <footer>Footer</footer>
-        </body></html>
-        "#;
+        let doc = scraper::Html::parse_document(pruned_gallery);
+        let parsed = pururin::parse_gallery_document(&doc, "47226")
+            .expect("pururin gallery should parse");
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["data"]["id"], 47226);
+        assert!(
+            !parsed["data"]["title"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+        assert!(
+            !parsed["data"]["image"]
+                .as_array()
+                .expect("image array")
+                .is_empty()
+        );
 
-        let pruned_search = pururin::prune_search_html(real_search_html);
-        assert!(pruned_search.contains("Pururin Search Result"));
-        assert!(!pruned_search.contains("<footer>"));
+        let search_bytes = janda
+            .fetch_body(&format!("{}/search?q=elf&page=1", PURURIN_URL))
+            .await
+            .expect("fetch pururin search");
+        let raw_search = String::from_utf8_lossy(&search_bytes);
+        let pruned_search = pururin::prune_search_html(&raw_search);
+        assert!(pruned_search.len() < raw_search.len());
+        assert!(!pruned_search.contains("class=\"pagination"));
+
+        let search_doc = scraper::Html::parse_document(pruned_search);
+        let results = pururin::parse_search_document(&search_doc);
+        assert!(!results.is_empty());
+        assert!(results.iter().all(|r| r.id > 0 && !r.title.is_empty()));
     }
 }

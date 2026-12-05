@@ -50,18 +50,22 @@ static SEL_TITLE: LazyLock<Selector> =
 
 pub fn prune_search_html(html: &str) -> &str {
     let end_pos = html
-        .find("<footer")
+        .rfind("class=\"pagination")
+        .or_else(|| html.rfind("class='pagination"))
+        .or_else(|| html.rfind("class=\"page_numbers"))
+        .or_else(|| html.find("id=\"footer-ban-agsy\""))
+        .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
-        .or_else(|| html.rfind("class=\"pagination\""))
-        .or_else(|| html.rfind("class=\"page_numbers\""))
         .unwrap_or(html.len());
     &html[..end_pos]
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
     let end_pos = html
-        .find("id=\"related\"")
+        .find("id=\"footer-ban-agsy\"")
+        .or_else(|| html.find("id=\"similar-content\""))
+        .or_else(|| html.find("id=\"related\""))
         .or_else(|| html.find("class=\"related\""))
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
@@ -113,7 +117,7 @@ fn extract_gallery_id_from_document(document: &Html) -> Option<String> {
     None
 }
 
-fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
+pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
     let title = document
         .select(&SEL_H1)
         .next()
@@ -212,7 +216,7 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
     res
 }
 
-fn parse_search_document(document: &Html) -> Vec<ThreehentaiSearchParity> {
+pub(crate) fn parse_search_document(document: &Html) -> Vec<ThreehentaiSearchParity> {
     let mut hrefs = Vec::new();
     let mut titles_clean = Vec::new();
 
