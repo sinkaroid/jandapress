@@ -1,9 +1,12 @@
 use crate::jandapress::JandaPress;
 use crate::scraper::{
-    asmhentai, hentai2read, hentaifox, nhentai, pururin, simply_hentai, threehentai,
+    asmhentai, hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
 };
 use async_graphql::{Context, Object, Schema, SimpleObject};
 use serde::Deserialize;
+
+#[derive(Clone)]
+pub struct RequestBaseUrl(pub String);
 
 // --- GraphQL Schema Type Mappings ---
 
@@ -268,6 +271,49 @@ pub struct ThreehentaiSearchResult {
     pub source: String,
 }
 
+// --- hitomi ---
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct HitomiGetData {
+    pub title: String,
+    pub id: i64,
+    pub r#type: String,
+    pub language: String,
+    pub tags: Vec<String>,
+    pub artists: Vec<String>,
+    pub groups: Vec<String>,
+    pub parodies: Vec<String>,
+    pub characters: Vec<String>,
+    pub total: i32,
+    pub image: Vec<String>,
+    pub upload_date: String,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct HitomiGetResult {
+    pub success: bool,
+    pub data: HitomiGetData,
+    pub source: String,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct HitomiSearchData {
+    pub title: String,
+    pub id: i64,
+    pub r#type: String,
+    pub language: String,
+    pub cover: String,
+    pub link: String,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct HitomiSearchResult {
+    pub success: bool,
+    pub data: Vec<HitomiSearchData>,
+    pub page: i32,
+    pub sort: String,
+    pub source: String,
+}
+
 // --- GraphQL Resolver Sub-Objects ---
 
 pub struct NhentaiQueries;
@@ -506,6 +552,54 @@ impl ThreehentaiQueries {
     }
 }
 
+pub struct HitomiQueries;
+
+#[Object]
+impl HitomiQueries {
+    async fn get(
+        &self,
+        ctx: &Context<'_>,
+        book: i32,
+    ) -> Result<HitomiGetResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        let base_url = ctx
+            .data_opt::<RequestBaseUrl>()
+            .map(|b| b.0.as_str())
+            .unwrap_or("");
+        let val = hitomi::scrape_get(janda, &book.to_string(), base_url).await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+
+    async fn search(
+        &self,
+        ctx: &Context<'_>,
+        key: String,
+        #[graphql(default = 1)] page: i32,
+        #[graphql(default = "date")] sort: String,
+    ) -> Result<HitomiSearchResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        let base_url = ctx
+            .data_opt::<RequestBaseUrl>()
+            .map(|b| b.0.as_str())
+            .unwrap_or("");
+        let val = hitomi::scrape_search(janda, &key, page as u32, &sort, base_url).await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+
+    async fn random(&self, ctx: &Context<'_>) -> Result<HitomiGetResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        let base_url = ctx
+            .data_opt::<RequestBaseUrl>()
+            .map(|b| b.0.as_str())
+            .unwrap_or("");
+        let val = hitomi::scrape_random(janda, base_url).await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+}
+
 // --- Root Schema ---
 
 pub struct Query;
@@ -540,6 +634,10 @@ impl Query {
     #[graphql(name = "threehentai")]
     async fn threehentai(&self) -> ThreehentaiQueries {
         ThreehentaiQueries
+    }
+
+    async fn hitomi(&self) -> HitomiQueries {
+        HitomiQueries
     }
 }
 

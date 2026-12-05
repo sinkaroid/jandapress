@@ -4,7 +4,7 @@ mod tests {
     use crate::jandapress::JandaPress;
     use crate::scraper::{
         ASMHENTAI_URL, HENTAIFOX_URL, PURURIN_URL, THREEHENTAI_URL, asmhentai, hentai2read,
-        hentaifox, nhentai, pururin, simply_hentai, threehentai,
+        hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
     };
 
     fn get_test_janda() -> JandaPress {
@@ -237,7 +237,10 @@ mod tests {
         assert_eq!(exts.get(&503).copied(), Some(".webp"));
 
         let search_bytes = janda
-            .fetch_body(&format!("{}/search/?q=elf&sort=latest&page=1", HENTAIFOX_URL))
+            .fetch_body(&format!(
+                "{}/search/?q=elf&sort=latest&page=1",
+                HENTAIFOX_URL
+            ))
             .await
             .expect("fetch hentaifox search");
         let raw_search = String::from_utf8_lossy(&search_bytes);
@@ -264,8 +267,7 @@ mod tests {
             let second_cat = parsed_search[1].category.clone();
             let mut mutated = raw_search.to_string();
             mutated.replace_range(cat_start..cat_start + cat_end + 5, "");
-            let shifted_doc =
-                scraper::Html::parse_document(hentaifox::prune_search_html(&mutated));
+            let shifted_doc = scraper::Html::parse_document(hentaifox::prune_search_html(&mutated));
             let shifted_results = hentaifox::parse_search_document(&shifted_doc);
             assert_eq!(shifted_results.len(), parsed_search.len() - 1);
             assert_eq!(shifted_results[0].id, second_id);
@@ -336,7 +338,10 @@ mod tests {
         );
 
         let search_bytes = janda
-            .fetch_body(&format!("{}/search?q=elf&page=1&sort=recent", THREEHENTAI_URL))
+            .fetch_body(&format!(
+                "{}/search?q=elf&page=1&sort=recent",
+                THREEHENTAI_URL
+            ))
             .await
             .expect("fetch 3hentai search");
         let raw_search = String::from_utf8_lossy(&search_bytes);
@@ -365,16 +370,11 @@ mod tests {
         assert!(!pruned_gallery.contains("id=\"g-edit-modal\""));
 
         let doc = scraper::Html::parse_document(pruned_gallery);
-        let parsed = pururin::parse_gallery_document(&doc, "47226")
-            .expect("pururin gallery should parse");
+        let parsed =
+            pururin::parse_gallery_document(&doc, "47226").expect("pururin gallery should parse");
         assert_eq!(parsed["success"], true);
         assert_eq!(parsed["data"]["id"], 47226);
-        assert!(
-            !parsed["data"]["title"]
-                .as_str()
-                .unwrap_or("")
-                .is_empty()
-        );
+        assert!(!parsed["data"]["title"].as_str().unwrap_or("").is_empty());
         assert!(
             !parsed["data"]["image"]
                 .as_array()
@@ -435,5 +435,276 @@ mod tests {
             serde_json::from_value(hentaifox_payload)
                 .expect("HentaifoxSearchResult should deserialize from HentaifoxSearchParity");
         assert_eq!(hentaifox_gql.data[0].id, 179038);
+    }
+
+    #[tokio::test]
+    async fn test_hitomi_gg_and_btree_and_graphql_parity() {
+        let sample_gg = r#"
+            'use strict';
+            gg = { m: function(g) {
+            var o = 1;
+            switch (g) {
+            case 42:
+            case 1435:
+            o = 0; break;
+            }
+            return o;
+            },
+            s: function(h) { var m = /(..)(.)$/.exec(h); return parseInt(m[2]+m[1], 16).toString(10); },
+            b: '1796482802/'
+            };
+        "#;
+        let gg = hitomi::HitomiGg::parse(sample_gg).expect("gg.js should parse");
+        assert_eq!(gg.b, "1796482802/");
+        assert_eq!(gg.m(1435), 0);
+        assert_eq!(gg.m(999), 1);
+
+        let hash = "f1c1c7a98c49b7a9718aa61d4afb00b781517d36c7ddedfb9894aad9532bc9b5";
+        assert_eq!(hitomi::HitomiGg::s(hash), Some(1435));
+
+        let file = hitomi::HitomiFile {
+            hash: hash.to_string(),
+            name: "01.png".to_string(),
+            hasavif: Some(1),
+        };
+        assert_eq!(
+            hitomi::resolve_cdn_url(&gg, &file, "webp").as_deref(),
+            Some(
+                "https://w1.gold-usergeneratedcontent.net/1796482802/1435/f1c1c7a98c49b7a9718aa61d4afb00b781517d36c7ddedfb9894aad9532bc9b5.webp"
+            )
+        );
+        assert_eq!(
+            hitomi::resolve_cdn_url(&gg, &file, "avif").as_deref(),
+            Some(
+                "https://a1.gold-usergeneratedcontent.net/1796482802/1435/f1c1c7a98c49b7a9718aa61d4afb00b781517d36c7ddedfb9894aad9532bc9b5.avif"
+            )
+        );
+
+        let sample_gallery_js = r#"var galleryinfo = {"id":"4381173","title":"Erotic Actress Nene","language":"japanese","type":"doujinshi","artists":[{"artist":"kiliu"}],"tags":[{"tag":"bbw","female":"1"}],"files":[{"hash":"f1c1c7a98c49b7a9718aa61d4afb00b781517d36c7ddedfb9894aad9532bc9b5","name":"01.png","hasavif":1}]};"#;
+        let info =
+            hitomi::parse_gallery_info_js(sample_gallery_js).expect("galleryinfo should parse");
+        assert_eq!(info.id, 4381173);
+        assert_eq!(info.title, "Erotic Actress Nene");
+        assert_eq!(info.files.len(), 1);
+
+        // Encode and decode a synthetic 1-key B-tree node (order 16 -> 17 subnodes)
+        let term_hash = hitomi::hash_term("elf");
+        let mut raw_node = Vec::new();
+        raw_node.extend_from_slice(&1i32.to_be_bytes()); // 1 key
+        raw_node.extend_from_slice(&4i32.to_be_bytes()); // key len = 4
+        raw_node.extend_from_slice(&term_hash);
+        raw_node.extend_from_slice(&1i32.to_be_bytes()); // 1 data entry
+        raw_node.extend_from_slice(&1024u64.to_be_bytes()); // offset
+        raw_node.extend_from_slice(&12i32.to_be_bytes()); // length
+        for _ in 0..17 {
+            raw_node.extend_from_slice(&0u64.to_be_bytes());
+        }
+        let node = hitomi::decode_btree_node(&raw_node).expect("btree node should decode");
+        assert_eq!(hitomi::locate_key_in_node(&term_hash, &node), (true, 0));
+        assert_eq!(node.datas[0], (1024, 12));
+
+        let ids = hitomi::decode_gallery_ids_be(&[0x00, 0x42, 0xd9, 0xf5, 0x00, 0x42, 0xd9, 0xe3]);
+        assert_eq!(ids, vec![4381173, 4381155]);
+
+        let formatted_date = hitomi::format_hitomi_upload_date("2025-12-05 10:32:00-06");
+        assert!(
+            formatted_date.contains("December")
+                && formatted_date.contains("2025")
+                && formatted_date.contains("ago)"),
+            "unexpected formatted Hitomi upload_date: {}",
+            formatted_date
+        );
+        let formatted_rfc3339 = hitomi::format_hitomi_upload_date("2025-12-05T10:32:00Z");
+        assert!(formatted_rfc3339.contains("December") && formatted_rfc3339.contains("ago)"));
+        assert_eq!(hitomi::format_hitomi_upload_date(""), "");
+
+        // Public base URL resolution
+        let mut janda = get_test_janda();
+        janda.public_base_url = None;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static("api.example.com"),
+        );
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("https"),
+        );
+        assert_eq!(
+            janda.resolve_public_base_url(&headers),
+            "https://api.example.com"
+        );
+
+        // GraphQL parity check
+        let hitomi_get_gql: crate::graphql::schema::HitomiGetResult =
+            serde_json::from_value(serde_json::json!({
+                "success": true,
+                "data": hitomi::HitomiGetParity {
+                    title: "Erotic Actress Nene".to_string(),
+                    id: 4381173,
+                    r#type: "doujinshi".to_string(),
+                    language: "japanese".to_string(),
+                    tags: vec!["bbw".to_string()],
+                    artists: vec!["kiliu".to_string()],
+                    groups: vec![],
+                    parodies: vec![],
+                    characters: vec![],
+                    total: 1,
+                    image: vec!["https://api.example.com/hitomi/image/4381173/1.webp".to_string()],
+                    upload_date: String::new(),
+                },
+                "source": "https://hitomi.la/galleries/4381173.html",
+            }))
+            .expect("HitomiGetResult should deserialize");
+        assert_eq!(hitomi_get_gql.data.id, 4381173);
+
+        let hitomi_search_gql: crate::graphql::schema::HitomiSearchResult =
+            serde_json::from_value(serde_json::json!({
+                "success": true,
+                "data": [hitomi::HitomiSearchParity {
+                    title: "Erotic Actress Nene".to_string(),
+                    id: 4381173,
+                    r#type: "doujinshi".to_string(),
+                    language: "japanese".to_string(),
+                    cover: "https://api.example.com/hitomi/image/4381173/1.webp".to_string(),
+                    link: "https://hitomi.la/galleries/4381173.html".to_string(),
+                }],
+                "page": 1,
+                "sort": "date",
+                "source": "https://ltn.gold-usergeneratedcontent.net/index-all.nozomi",
+            }))
+            .expect("HitomiSearchResult should deserialize");
+        assert_eq!(hitomi_search_gql.data[0].id, 4381173);
+        assert_eq!(hitomi_search_gql.sort, "date");
+
+        // Sorted .nozomi URL construction checks
+        assert_eq!(
+            hitomi::build_nozomi_url("all", "date").as_deref(),
+            Some("https://ltn.gold-usergeneratedcontent.net/index-all.nozomi")
+        );
+        assert_eq!(
+            hitomi::build_nozomi_url("all", "popular-week").as_deref(),
+            Some("https://ltn.gold-usergeneratedcontent.net/n/popular/week-all.nozomi")
+        );
+        assert_eq!(
+            hitomi::build_nozomi_url("language:japanese", "published").as_deref(),
+            Some("https://ltn.gold-usergeneratedcontent.net/n/date/published-japanese.nozomi")
+        );
+        assert_eq!(
+            hitomi::build_nozomi_url("female:bbw", "popular-month").as_deref(),
+            Some("https://ltn.gold-usergeneratedcontent.net/n/tag/popular/month/female%3Abbw-all.nozomi")
+        );
+        assert_eq!(
+            hitomi::build_nozomi_url_with_lang("female:bbw", "japanese", "popular-week").as_deref(),
+            Some("https://ltn.gold-usergeneratedcontent.net/n/tag/popular/week/female%3Abbw-japanese.nozomi")
+        );
+        let (pos, neg) = hitomi::parse_search_tokens(
+            r#"female:"sole female" language:japanese elf -netorare -female:"guro""#,
+        );
+        assert_eq!(
+            pos,
+            vec![
+                "female:sole female".to_string(),
+                "language:japanese".to_string(),
+                "elf".to_string()
+            ]
+        );
+        assert_eq!(
+            neg,
+            vec!["netorare".to_string(), "female:guro".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hitomi_live_get_random_search_and_proxy() {
+        let janda = get_test_janda();
+        let base = "https://api.example.com";
+
+        // 1. Random gallery -> scrape_get
+        let random_val = hitomi::scrape_random(&janda, base)
+            .await
+            .expect("hitomi scrape_random should succeed");
+        assert_eq!(random_val["success"], true);
+        let gid = random_val["data"]["id"]
+            .as_i64()
+            .expect("random gallery id");
+        assert!(gid > 0);
+        let images = random_val["data"]["image"].as_array().expect("image array");
+        assert!(!images.is_empty());
+        assert!(
+            images[0]
+                .as_str()
+                .unwrap_or("")
+                .starts_with(&format!("{}/hitomi/image/{}/1.webp", base, gid))
+        );
+        let upload_date = random_val["data"]["upload_date"].as_str().unwrap_or("");
+        assert!(
+            upload_date.contains("ago)"),
+            "expected formatted upload_date, got: {}",
+            upload_date
+        );
+
+        // 2. Streaming image proxy for page 1
+        let proxy_res = hitomi::proxy_image(&janda, &gid.to_string(), "1.webp")
+            .await
+            .expect("hitomi proxy_image should succeed");
+        assert_eq!(proxy_res.status(), axum::http::StatusCode::OK);
+        let ct = proxy_res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("image/"), "unexpected Content-Type: {}", ct);
+        let body_bytes = axum::body::to_bytes(proxy_res.into_body(), 20 * 1024 * 1024)
+            .await
+            .expect("read proxied image stream");
+        assert!(!body_bytes.is_empty());
+
+        // 3. .nozomi search (tag + sorted popular-week)
+        let nozomi_res = hitomi::scrape_search(&janda, "female:bbw", 1, "popular-week", base)
+            .await
+            .expect("hitomi nozomi sorted search should succeed");
+        assert_eq!(nozomi_res["success"], true);
+        assert_eq!(nozomi_res["sort"], "popular-week");
+        let nozomi_items = nozomi_res["data"].as_array().expect("nozomi results");
+        assert!(!nozomi_items.is_empty());
+
+        // 4. Binary B-tree galleriesindex keyword search (date & sorted popular-today)
+        let btree_res = hitomi::scrape_search(&janda, "elf", 1, "date", base)
+            .await
+            .expect("hitomi btree search should succeed");
+        assert_eq!(btree_res["success"], true);
+        let btree_items = btree_res["data"].as_array().expect("btree results");
+        assert!(!btree_items.is_empty());
+
+        let btree_sorted = hitomi::scrape_search(&janda, "elf", 1, "popular-today", base)
+            .await
+            .expect("hitomi btree popular-today search should succeed");
+        assert_eq!(btree_sorted["success"], true);
+        assert_eq!(btree_sorted["sort"], "popular-today");
+        assert!(!btree_sorted["data"].as_array().expect("sorted btree").is_empty());
+
+        let combined_nozomi =
+            hitomi::scrape_search(&janda, "female:bbw language:japanese", 1, "popular-week", base)
+                .await
+                .expect("hitomi combined tag+language+sort search should succeed");
+        assert_eq!(combined_nozomi["success"], true);
+        assert!(combined_nozomi["source"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/n/tag/popular/week/female%3Abbw-japanese.nozomi"));
+        assert!(!combined_nozomi["data"].as_array().expect("combined nozomi").is_empty());
+
+        let mixed_intersect = hitomi::scrape_search(&janda, "female:bbw elf", 1, "date", base)
+            .await
+            .expect("hitomi mixed nozomi + btree intersection should succeed");
+        assert_eq!(mixed_intersect["success"], true);
+        assert!(!mixed_intersect["data"].as_array().expect("mixed intersect").is_empty());
+
+        let unquoted_multi = hitomi::scrape_search(&janda, "female:sole female", 1, "date", base)
+            .await
+            .expect("hitomi unquoted multi-word tag fallback should succeed");
+        assert_eq!(unquoted_multi["success"], true);
+        assert!(!unquoted_multi["data"].as_array().expect("unquoted multi").is_empty());
     }
 }

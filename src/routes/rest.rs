@@ -1,12 +1,14 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::{
-    asmhentai, hentai2read, hentaifox, nhentai, pururin, simply_hentai, threehentai,
+    asmhentai, hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
 };
 use crate::utils::is_numeric;
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    response::Response,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -77,6 +79,25 @@ fn validate_threehentai_sort(sort_str: Option<&str>) -> Result<String, AppError>
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("recent");
     let allowed = ["recent", "popular-24h", "popular-7d", "popular"];
+    if allowed.contains(&sort) {
+        Ok(sort.to_string())
+    } else {
+        Err(AppError::ValidationError {
+            message: format!("Invalid sort: {}", allowed.join(", ")),
+        })
+    }
+}
+
+fn validate_hitomi_sort(sort_str: Option<&str>) -> Result<String, AppError> {
+    let sort = sort_str.filter(|s| !s.trim().is_empty()).unwrap_or("date");
+    let allowed = [
+        "date",
+        "published",
+        "popular",
+        "popular-today",
+        "popular-week",
+        "popular-month",
+    ];
     if allowed.contains(&sort) {
         Ok(sort.to_string())
     } else {
@@ -406,4 +427,72 @@ pub async fn threehentai_search(
 pub async fn threehentai_random(State(janda): State<JandaPress>) -> Result<Json<Value>, AppError> {
     let data = threehentai::scrape_random(&janda).await?;
     Ok(Json(data))
+}
+
+// --- hitomi Route Handlers ---
+
+pub async fn hitomi_get(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+    Query(query): Query<BookQuery>,
+) -> Result<Json<Value>, AppError> {
+    let book =
+        query
+            .book
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::ValidationError {
+                message: "Parameter book is required".to_string(),
+            })?;
+
+    if !is_numeric(&book) {
+        return Err(AppError::ValidationError {
+            message: "Parameter book must be number".to_string(),
+        });
+    }
+
+    let base_url = janda.resolve_public_base_url(&headers);
+    let data = hitomi::scrape_get(&janda, &book, &base_url).await?;
+    Ok(Json(data))
+}
+
+pub async fn hitomi_search(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    let key =
+        query
+            .key
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::ValidationError {
+                message: "Parameter key is required".to_string(),
+            })?;
+
+    let page = validate_page(query.page.as_deref())?;
+    let sort = validate_hitomi_sort(query.sort.as_deref())?;
+    let base_url = janda.resolve_public_base_url(&headers);
+    let data = hitomi::scrape_search(&janda, &key, page, &sort, &base_url).await?;
+    Ok(Json(data))
+}
+
+pub async fn hitomi_random(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let base_url = janda.resolve_public_base_url(&headers);
+    let data = hitomi::scrape_random(&janda, &base_url).await?;
+    Ok(Json(data))
+}
+
+pub async fn hitomi_image(
+    State(janda): State<JandaPress>,
+    Path((book, file)): Path<(String, String)>,
+) -> Result<Response, AppError> {
+    if !is_numeric(&book) {
+        return Err(AppError::ValidationError {
+            message: "Parameter book must be number".to_string(),
+        });
+    }
+
+    hitomi::proxy_image(&janda, &book, &file).await
 }

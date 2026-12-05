@@ -9,6 +9,7 @@ pub struct Config {
     pub nhentai_api_key: Option<String>,
     pub user_agent: String,
     pub malloc_trim: bool,
+    pub public_base_url: Option<String>,
 }
 
 fn clean_env_val(val: String) -> String {
@@ -77,6 +78,12 @@ impl Config {
             .map(|val| parse_bool_env(&val))
             .unwrap_or(false);
 
+        let public_base_url = env::var("PUBLIC_BASE_URL")
+            .ok()
+            .map(clean_env_val)
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
         Self {
             port,
             jandapress_graphql,
@@ -85,6 +92,7 @@ impl Config {
             nhentai_api_key,
             user_agent,
             malloc_trim,
+            public_base_url,
         }
     }
 }

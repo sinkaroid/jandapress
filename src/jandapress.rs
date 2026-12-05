@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use crate::middleware::RateLimitState;
+use crate::scraper::hitomi::HitomiCache;
 
 #[derive(Clone)]
 pub struct JandaPress {
@@ -18,8 +19,10 @@ pub struct JandaPress {
     #[allow(dead_code)]
     pub nhentai_api_key: Option<String>,
     pub user_agent: String,
+    pub public_base_url: Option<String>,
     pub rate_limit: RateLimitState,
     pub nhentai_headers: HeaderMap,
+    pub hitomi: HitomiCache,
     server_location_cache: Arc<RwLock<Option<(Instant, String)>>>,
     simply_hentai_mock_cache: Arc<RwLock<Option<(Instant, bool)>>>,
 }
@@ -71,11 +74,48 @@ impl JandaPress {
             cache,
             nhentai_api_key: config.nhentai_api_key.clone(),
             user_agent: config.user_agent.clone(),
+            public_base_url: config.public_base_url.clone(),
             rate_limit,
             nhentai_headers,
+            hitomi: HitomiCache::new(),
             server_location_cache: Arc::new(RwLock::new(None)),
             simply_hentai_mock_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Resolve the external base URL (PUBLIC_BASE_URL or X-Forwarded-Proto + Host) for proxied image URLs.
+    pub fn resolve_public_base_url(&self, headers: &axum::http::HeaderMap) -> String {
+        if let Some(ref base) = self.public_base_url {
+            return base.clone();
+        }
+
+        let host = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(axum::http::header::HOST))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(host) = host else {
+            return String::new();
+        };
+
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if host.starts_with("localhost") || host.starts_with("127.0.0.1") {
+                    "http"
+                } else {
+                    "https"
+                }
+            });
+
+        format!("{}://{}", proto, host)
     }
 
     pub fn nhentai_headers(&self) -> HeaderMap {

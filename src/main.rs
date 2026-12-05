@@ -115,6 +115,9 @@ async fn main() {
         .route("/3hentai/get", get(rest::threehentai_get))
         .route("/3hentai/search", get(rest::threehentai_search))
         .route("/3hentai/random", get(rest::threehentai_random))
+        .route("/hitomi/get", get(rest::hitomi_get))
+        .route("/hitomi/search", get(rest::hitomi_search))
+        .route("/hitomi/random", get(rest::hitomi_random))
         .layer(tower_http::cors::CorsLayer::permissive()) // Permissive CORS exactly matching Honos default enabled CORS
         .route_layer(axum::middleware::from_fn_with_state(
             janda.clone(),
@@ -125,11 +128,17 @@ async fn main() {
             slow_down_middleware,
         ));
 
+    // D. Hitomi streaming image proxy (excluded from 50 req/15m rate limiter so multi-page galleries load without 429)
+    let hitomi_image_route = Router::<JandaPress>::new()
+        .route("/hitomi/image/{book}/{file}", get(rest::hitomi_image))
+        .layer(tower_http::cors::CorsLayer::permissive());
+
     // 7. Assemble final Router
     let mut app = Router::new()
         .merge(root_route.with_state(janda.clone()))
         .merge(redirect_routes.with_state(janda.clone()))
         .merge(scraper_routes.with_state(janda.clone()))
+        .merge(hitomi_image_route.with_state(janda.clone()))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/doc", get(doc::doc_handler))
         .route("/playground", get(doc::playground_handler));
@@ -143,11 +152,16 @@ async fn main() {
             .limit_complexity(50)
             .finish();
 
+        let gql_state = graphql::handler::GraphQLState {
+            schema,
+            janda: janda.clone(),
+        };
+
         app = app.route(
             "/graphql",
             get(graphql::graphql_get_handler)
                 .post(graphql::graphql_post_handler)
-                .with_state(schema),
+                .with_state(gql_state),
         );
     }
 
