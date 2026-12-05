@@ -396,4 +396,44 @@ mod tests {
         assert!(!results.is_empty());
         assert!(results.iter().all(|r| r.id > 0 && !r.title.is_empty()));
     }
+
+    #[test]
+    fn test_graphql_search_schema_deserialization() {
+        let pururin_payload = serde_json::json!({
+            "success": true,
+            "data": [pururin::PururinSearchParity {
+                title: "Jeanne Alter".to_string(),
+                cover: Some("https://pururin.me/assets/images/data/47226/cover.jpg".to_string()),
+                id: 47226,
+                language: "English".to_string(),
+                info: "English, 32 Pages".to_string(),
+                total: 32,
+            }],
+            "page": 1,
+            "sort": null,
+            "source": "https://pururin.me/search?q=elf&page=1",
+        });
+        let pururin_gql: crate::graphql::schema::PururinSearchResult =
+            serde_json::from_value(pururin_payload)
+                .expect("PururinSearchResult should deserialize from PururinSearchParity");
+        assert_eq!(pururin_gql.data[0].id, 47226);
+
+        let hentaifox_payload = serde_json::json!({
+            "success": true,
+            "data": [hentaifox::HentaifoxSearchParity {
+                title: "Futanari no Elf".to_string(),
+                id: 179038,
+                language: "Translated".to_string(),
+                category: "doujinshi".to_string(),
+                link: "https://hentaifox.com/gallery/179038/".to_string(),
+            }],
+            "page": 1,
+            "sort": "latest",
+            "source": "https://hentaifox.com/search/?q=elf&sort=latest&page=1",
+        });
+        let hentaifox_gql: crate::graphql::schema::HentaifoxSearchResult =
+            serde_json::from_value(hentaifox_payload)
+                .expect("HentaifoxSearchResult should deserialize from HentaifoxSearchParity");
+        assert_eq!(hentaifox_gql.data[0].id, 179038);
+    }
 }

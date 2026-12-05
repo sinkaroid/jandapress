@@ -102,7 +102,6 @@ pub struct PururinSearchData {
     pub id: i64,
     pub language: String,
     pub info: String,
-    pub link: String,
     pub total: i32,
 }
 
@@ -136,7 +135,6 @@ pub struct HentaifoxGetResult {
 #[derive(SimpleObject, Deserialize, Clone)]
 pub struct HentaifoxSearchData {
     pub title: String,
-    pub cover: String,
     pub id: i64,
     pub language: String,
     pub category: String,
