@@ -707,4 +707,255 @@ mod tests {
         assert_eq!(unquoted_multi["success"], true);
         assert!(!unquoted_multi["data"].as_array().expect("unquoted multi").is_empty());
     }
+
+    #[test]
+    fn test_proxy_config_validation_and_credential_masking() {
+        use crate::config::sanitize_url_credentials;
+        use std::collections::HashMap;
+
+        for valid in [
+            "http://203.0.113.10:45050",
+            "https://user:pass@proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "  socks5h://user:pass@proxy.example.com:1080  ",
+        ] {
+            let mut map = HashMap::new();
+            map.insert("PROXY_URL", valid.to_owned());
+            let cfg = Config::from_env_vars_checked(|k| map.get(k).cloned())
+                .expect("valid proxy URL should parse");
+            assert_eq!(cfg.proxy_url.as_deref(), Some(valid.trim()));
+        }
+
+        let mut blank = HashMap::new();
+        blank.insert("PROXY_URL", "   ".to_owned());
+        let blank_cfg = Config::from_env_vars_checked(|k| blank.get(k).cloned()).unwrap();
+        assert!(blank_cfg.proxy_url.is_none());
+        assert!(!blank_cfg.proxy_media);
+
+        let mut alias = HashMap::new();
+        alias.insert(
+            "JANDAPRESS_PROXY_URL",
+            "socks5h://proxy.example.com:40000".to_owned(),
+        );
+        alias.insert("PROXY_MEDIA", "true".to_owned());
+        let alias_cfg = Config::from_env_vars_checked(|k| alias.get(k).cloned()).unwrap();
+        assert_eq!(
+            alias_cfg.proxy_url.as_deref(),
+            Some("socks5h://proxy.example.com:40000")
+        );
+        assert!(alias_cfg.proxy_media);
+
+        let mut masked_map = HashMap::new();
+        masked_map.insert(
+            "PROXY_URL",
+            "http://proxyuser:proxypass@203.0.113.20:45050".to_owned(),
+        );
+        masked_map.insert("NHENTAI_API_KEY", "nhk_secret_example_12345".to_owned());
+        let masked_cfg = Config::from_env_vars_checked(|k| masked_map.get(k).cloned()).unwrap();
+        let debug_str = format!("{:?}", masked_cfg);
+        assert!(!debug_str.contains("proxyuser"));
+        assert!(!debug_str.contains("proxypass"));
+        assert!(!debug_str.contains("nhk_secret_example_12345"));
+        assert!(debug_str.contains("203.0.113.20:45050"));
+
+        let sanitized = sanitize_url_credentials("http://proxyuser:proxypass@203.0.113.20:45050");
+        assert!(!sanitized.contains("proxypass"));
+        assert!(sanitized.contains("203.0.113.20:45050"));
+
+        for invalid in ["ftp://proxy.example.com:21", "not-a-url", "http://"] {
+            let mut bad = HashMap::new();
+            bad.insert("PROXY_URL", invalid.to_owned());
+            assert!(
+                Config::from_env_vars_checked(|k| bad.get(k).cloned()).is_err(),
+                "expected error for {}",
+                invalid
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_proxy_circuit_breaker_and_direct_fallback() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ndirect-ok")
+                    .await;
+            }
+        });
+
+        // 1. Mock proxy returning 407 -> trips 60s cooldown & skips proxy on subsequent call
+        let dead_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy.local_addr().unwrap();
+        let dead_hits = Arc::new(AtomicU64::new(0));
+        let dead_hits_bg = Arc::clone(&dead_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = dead_proxy.accept().await {
+                dead_hits_bg.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let mut env_407 = HashMap::new();
+        env_407.insert("PROXY_URL", format!("http://{dead_proxy_addr}"));
+        let cfg_407 = Config::from_env_vars_checked(|k| env_407.get(k).cloned()).unwrap();
+        let janda_407 = JandaPress::new_with_proxy_no_proxy(&cfg_407, None);
+
+        let r1 = janda_407
+            .send_with_direct_fallback(|c| c.get(format!("http://{target_addr}/")))
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        assert_eq!(r1.text().await.unwrap(), "direct-ok");
+        assert!(janda_407.is_proxy_in_cooldown());
+
+        // Second request skips proxy while in cooldown
+        let r2 = janda_407
+            .send_with_direct_fallback(|c| c.get(format!("http://{target_addr}/")))
+            .await
+            .unwrap();
+        assert_eq!(r2.text().await.unwrap(), "direct-ok");
+        assert_eq!(dead_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Unreachable proxy port -> trips cooldown & falls back to direct
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mut env_dead = HashMap::new();
+        env_dead.insert("PROXY_URL", format!("http://{closed_addr}"));
+        let cfg_dead = Config::from_env_vars_checked(|k| env_dead.get(k).cloned()).unwrap();
+        let janda_dead = JandaPress::new_with_proxy_no_proxy(&cfg_dead, None);
+
+        let r3 = janda_dead
+            .send_with_direct_fallback(|c| c.get(format!("http://{target_addr}/")))
+            .await
+            .unwrap();
+        assert_eq!(r3.text().await.unwrap(), "direct-ok");
+        assert!(janda_dead.is_proxy_in_cooldown());
+
+        // 3. Alive proxy blocked by target with 403 -> falls back once to direct WITHOUT cooldown
+        let waf_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let waf_proxy_addr = waf_proxy.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = waf_proxy.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut env_waf = HashMap::new();
+        env_waf.insert("PROXY_URL", format!("http://{waf_proxy_addr}"));
+        let cfg_waf = Config::from_env_vars_checked(|k| env_waf.get(k).cloned()).unwrap();
+        let janda_waf = JandaPress::new_with_proxy_no_proxy(&cfg_waf, None);
+
+        let r4 = janda_waf
+            .send_with_direct_fallback(|c| c.get(format!("http://{target_addr}/")))
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), reqwest::StatusCode::OK);
+        assert_eq!(r4.text().await.unwrap(), "direct-ok");
+        assert!(!janda_waf.is_proxy_in_cooldown());
+    }
+
+    #[tokio::test]
+    async fn test_media_direct_first_and_proxy_fallback() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ok_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = ok_server.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ndirect")
+                    .await;
+            }
+        });
+
+        let forbidden_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forbidden_addr = forbidden_server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = forbidden_server.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mock_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_proxy_addr = mock_proxy.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicU64::new(0));
+        let hits_bg = Arc::clone(&proxy_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = mock_proxy.accept().await {
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nvia-proxy")
+                    .await;
+            }
+        });
+
+        // Default PROXY_MEDIA=false -> direct 200 skips proxy completely (proxy_hits == 0)
+        let mut env_default = HashMap::new();
+        env_default.insert("PROXY_URL", format!("http://{mock_proxy_addr}"));
+        let cfg_default = Config::from_env_vars_checked(|k| env_default.get(k).cloned()).unwrap();
+        let janda_default = JandaPress::new_with_proxy_no_proxy(&cfg_default, None);
+
+        let direct_resp = janda_default
+            .send_direct_with_proxy_fallback(|c| c.get(format!("http://{ok_addr}/1.webp")))
+            .await
+            .unwrap();
+        assert_eq!(direct_resp.text().await.unwrap(), "direct");
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 0);
+
+        // Direct 403 -> seamlessly falls back to proxy (proxy_hits == 1)
+        let proxied_resp = janda_default
+            .send_direct_with_proxy_fallback(|c| c.get(format!("http://{forbidden_addr}/1.webp")))
+            .await
+            .unwrap();
+        assert_eq!(proxied_resp.text().await.unwrap(), "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 1);
+
+        // Opt-in PROXY_MEDIA=true -> hits proxy first (proxy_hits == 2)
+        let mut env_forced = HashMap::new();
+        env_forced.insert("PROXY_URL", format!("http://{mock_proxy_addr}"));
+        env_forced.insert("PROXY_MEDIA", "true".to_owned());
+        let cfg_forced = Config::from_env_vars_checked(|k| env_forced.get(k).cloned()).unwrap();
+        let janda_forced = JandaPress::new_with_proxy_no_proxy(&cfg_forced, None);
+
+        let forced_resp = janda_forced
+            .send_direct_with_proxy_fallback(|c| c.get(format!("http://{ok_addr}/1.webp")))
+            .await
+            .unwrap();
+        assert_eq!(forced_resp.text().await.unwrap(), "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::Relaxed), 2);
+    }
 }

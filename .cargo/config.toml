@@ -22,3 +22,6 @@ lint-fix = "clippy --fix --allow-dirty --allow-staged"
 
 # Run tests
 test-all = "test"
+
+# Bump manifest version (Cargo.toml + Cargo.lock)
+chore-release = ["run", "--locked", "--quiet", "--bin", "chore_release", "--"]
