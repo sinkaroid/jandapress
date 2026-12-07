@@ -1,7 +1,10 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::HENTAIFOX_URL;
-use crate::utils::remove_non_numeric;
+use crate::utils::{
+    remove_non_numeric, select_all, select_first, select_first_in, slice_utf8_clamped,
+    static_selector,
+};
 use scraper::{Html, Selector};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -56,21 +59,26 @@ fn map_g_th_code(code: &str) -> Option<&'static str> {
 /// Extract per-page image extensions from HentaiFox's inline `var g_th = $.parseJSON('...')`.
 pub fn extract_g_th_extensions(html: &str) -> HashMap<u32, &'static str> {
     let mut out = HashMap::new();
-    let Some(marker_pos) = html.find("var g_th") else {
+    let Some((_, after_marker)) = html.split_once("var g_th") else {
         return out;
     };
 
-    let after_marker = &html[marker_pos..];
-    let limit = after_marker.find("</script>").unwrap_or(after_marker.len());
-    let script_slice = &after_marker[..limit];
+    let script_slice = after_marker
+        .split_once("</script>")
+        .map_or(after_marker, |(head, _)| head);
 
     let Some(json_start) = script_slice.find('{') else {
         return out;
     };
-    let Some(json_rel_end) = script_slice[json_start..].find('}') else {
+    let Some(from_open) = script_slice.get(json_start..) else {
         return out;
     };
-    let json_slice = &script_slice[json_start..=json_start + json_rel_end];
+    let Some(json_rel_end) = from_open.find('}') else {
+        return out;
+    };
+    let Some(json_slice) = from_open.get(..=json_rel_end) else {
+        return out;
+    };
 
     let Ok(raw_map) = serde_json::from_str::<HashMap<String, String>>(json_slice) else {
         return out;
@@ -91,28 +99,37 @@ pub fn extract_g_th_extensions(html: &str) -> HashMap<u32, &'static str> {
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-static SEL_A_BUTTON: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a.g_button").expect("valid selector: a.g_button"));
-static SEL_TAG_BTN: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a.tag_btn").expect("valid selector: a.tag_btn"));
-static SEL_G_THUMB_IMG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.g_thumb img").expect("valid selector: g_thumb img"));
-static SEL_IMG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("img").expect("valid selector: img"));
-static SEL_PAGES: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("span.i_text.pages").expect("valid selector: pages"));
-static SEL_INFO_H1: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.info h1").expect("valid selector: info_h1"));
-static SEL_SEARCH_THUMB: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("div.lc_galleries div.thumb")
-        .expect("valid selector: div.lc_galleries div.thumb")
-});
-static SEL_G_TITLE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("h2.g_title").expect("valid selector: g_title"));
-static SEL_G_CAT: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("h3.g_cat").expect("valid selector: g_cat"));
-static SEL_A: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a").expect("valid selector: a"));
+static SEL_A_BUTTON: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("a.g_button"));
+static SEL_TAG_BTN: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("a.tag_btn"));
+static SEL_G_THUMB_IMG: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("div.g_thumb img"));
+static SEL_IMG: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("img"));
+static SEL_PAGES: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("span.i_text.pages"));
+static SEL_INFO_H1: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.info h1"));
+static SEL_SEARCH_THUMB: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("div.lc_galleries div.thumb"));
+static SEL_G_TITLE: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("h2.g_title"));
+static SEL_G_CAT: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("h3.g_cat"));
+static SEL_A: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("a"));
+
+#[cfg(test)]
+pub(crate) fn selectors_valid() -> bool {
+    [
+        &SEL_A_BUTTON,
+        &SEL_TAG_BTN,
+        &SEL_G_THUMB_IMG,
+        &SEL_IMG,
+        &SEL_PAGES,
+        &SEL_INFO_H1,
+        &SEL_SEARCH_THUMB,
+        &SEL_G_TITLE,
+        &SEL_G_CAT,
+        &SEL_A,
+    ]
+    .iter()
+    .all(|s| s.is_some())
+}
 
 pub fn prune_search_html(html: &str) -> &str {
     // Cut trailing DOM (pagination, footer, scripts, trackers) after search results
@@ -124,7 +141,7 @@ pub fn prune_search_html(html: &str) -> &str {
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
@@ -137,7 +154,7 @@ pub fn prune_gallery_html(html: &str) -> &str {
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 fn extract_img_src(el: scraper::ElementRef<'_>) -> Option<&str> {
@@ -149,7 +166,10 @@ fn extract_img_src(el: scraper::ElementRef<'_>) -> Option<&str> {
 }
 
 fn normalize_base_dir(raw_img: &str) -> String {
-    let without_file = raw_img.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(raw_img);
+    let without_file = raw_img
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or(raw_img);
     if without_file.starts_with("//") {
         format!("https:{}", without_file)
     } else {
@@ -162,16 +182,14 @@ pub(crate) fn parse_gallery_document(
     document: &Html,
     book_id: &str,
 ) -> Option<(i64, String, Vec<String>, u32, String)> {
-    let id_str = document
-        .select(&SEL_A_BUTTON)
-        .next()
+    let id_str = select_first(document, SEL_A_BUTTON.as_ref())
         .and_then(|el| el.value().attr("href"))
         .and_then(|h| h.split('/').nth(2))
         .unwrap_or(book_id);
     let id = id_str.parse::<i64>().unwrap_or(0);
 
-    let tags: Vec<String> = document
-        .select(&SEL_TAG_BTN)
+    let tags: Vec<String> = select_all(document, SEL_TAG_BTN.as_ref())
+        .into_iter()
         .map(|el| {
             let text = el.text().collect::<String>();
             text.chars()
@@ -183,13 +201,16 @@ pub(crate) fn parse_gallery_document(
         .collect();
 
     // Prefer gallery page thumbnails (div.g_thumb img) so cover.jpg does not hijack extension probing
-    let raw_img = document
-        .select(&SEL_G_THUMB_IMG)
+    let raw_img = select_all(document, SEL_G_THUMB_IMG.as_ref())
+        .into_iter()
         .filter_map(extract_img_src)
         .next()
         .or_else(|| {
             let mut fallback_cover = None;
-            for src in document.select(&SEL_IMG).filter_map(extract_img_src) {
+            for src in select_all(document, SEL_IMG.as_ref())
+                .into_iter()
+                .filter_map(extract_img_src)
+            {
                 if !src.contains("/cover.") {
                     return Some(src);
                 }
@@ -202,18 +223,14 @@ pub(crate) fn parse_gallery_document(
 
     let parameter_img2 = normalize_base_dir(raw_img);
 
-    let page_count_str = document
-        .select(&SEL_PAGES)
-        .next()
+    let page_count_str = select_first(document, SEL_PAGES.as_ref())
         .map(|el| el.text().collect::<String>())
         .unwrap_or_default();
     let page_count = remove_non_numeric(&page_count_str)
         .parse::<u32>()
         .unwrap_or(0);
 
-    let title = document
-        .select(&SEL_INFO_H1)
-        .next()
+    let title = select_first(document, SEL_INFO_H1.as_ref())
         .map(|el| el.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
@@ -222,14 +239,12 @@ pub(crate) fn parse_gallery_document(
 
 pub(crate) fn parse_search_document(document: &Html) -> Vec<HentaifoxSearchParity> {
     let mut content = Vec::new();
-    for card in document.select(&SEL_SEARCH_THUMB) {
-        let Some(title_el) = card.select(&SEL_G_TITLE).next() else {
+    for card in select_all(document, SEL_SEARCH_THUMB.as_ref()) {
+        let Some(title_el) = select_first_in(card, SEL_G_TITLE.as_ref()) else {
             continue;
         };
         let title = title_el.text().collect::<String>().trim().to_string();
-        let Some(link_id) = title_el
-            .select(&SEL_A)
-            .next()
+        let Some(link_id) = select_first_in(title_el, SEL_A.as_ref())
             .and_then(|a| a.value().attr("href"))
             .and_then(|h| h.split('/').nth(2))
         else {
@@ -240,10 +255,8 @@ pub(crate) fn parse_search_document(document: &Html) -> Vec<HentaifoxSearchParit
             continue;
         }
 
-        let category = card
-            .select(&SEL_G_CAT)
-            .next()
-            .and_then(|el| el.select(&SEL_A).next())
+        let category = select_first_in(card, SEL_G_CAT.as_ref())
+            .and_then(|el| select_first_in(el, SEL_A.as_ref()))
             .and_then(|a| a.value().attr("href"))
             .and_then(|h| h.split('/').nth(2))
             .unwrap_or("")
@@ -325,10 +338,7 @@ async fn build_gallery_response(
 
     let mut image = Vec::with_capacity(page_count as usize);
     for i in 1..=page_count {
-        let ext = page_exts
-            .get(&i)
-            .copied()
-            .unwrap_or(extension_img.as_str());
+        let ext = page_exts.get(&i).copied().unwrap_or(extension_img.as_str());
         image.push(format!("{}/{}{}", parameter_img2, i, ext));
     }
 

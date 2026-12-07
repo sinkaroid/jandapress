@@ -250,24 +250,17 @@ pub async fn scrape_search(
         .into_iter()
         .map(|item| {
             let tag_ids = item.tag_ids.unwrap_or_default();
-            let mut resolved_tags = Vec::new();
-            for tag_id in tag_ids {
-                if let Some(tag) = tag_map.get(&tag_id) {
-                    resolved_tags.push(tag.clone());
+            let mut language = String::new();
+            let mut tags = Vec::new();
+            for tag_id in &tag_ids {
+                if let Some(tag) = tag_map.get(tag_id) {
+                    if language.is_empty() && tag.r#type == "language" {
+                        language = tag.name.clone();
+                    } else if tag.r#type == "tag" {
+                        tags.push(tag.name.clone());
+                    }
                 }
             }
-
-            let language = resolved_tags
-                .iter()
-                .find(|t| t.r#type == "language")
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
-
-            let tags = resolved_tags
-                .iter()
-                .filter(|t| t.r#type == "tag")
-                .map(|t| t.name.clone())
-                .collect();
 
             let english = item.english_title.unwrap_or_default();
             let japanese = item.japanese_title.unwrap_or_default();
@@ -315,24 +308,17 @@ pub async fn scrape_related(janda: &JandaPress, book_id: &str) -> Result<Value, 
         .into_iter()
         .map(|item| {
             let tag_ids = item.tag_ids.unwrap_or_default();
-            let mut resolved_tags = Vec::new();
-            for tag_id in tag_ids {
-                if let Some(tag) = tag_map.get(&tag_id) {
-                    resolved_tags.push(tag.clone());
+            let mut language = String::new();
+            let mut tags = Vec::new();
+            for tag_id in &tag_ids {
+                if let Some(tag) = tag_map.get(tag_id) {
+                    if language.is_empty() && tag.r#type == "language" {
+                        language = tag.name.clone();
+                    } else if tag.r#type == "tag" {
+                        tags.push(tag.name.clone());
+                    }
                 }
             }
-
-            let language = resolved_tags
-                .iter()
-                .find(|t| t.r#type == "language")
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
-
-            let tags = resolved_tags
-                .iter()
-                .filter(|t| t.r#type == "tag")
-                .map(|t| t.name.clone())
-                .collect();
 
             let english = item.english_title.unwrap_or_default();
             let japanese = item.japanese_title.unwrap_or_default();

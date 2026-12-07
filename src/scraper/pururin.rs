@@ -1,6 +1,7 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::PURURIN_URL;
+use crate::utils::{select_all, select_first, slice_utf8_clamped, static_selector};
 use scraper::{Html, Selector};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -80,26 +81,37 @@ fn get_url(url: &str) -> String {
 
 use std::sync::LazyLock;
 
-static SEL_META_TITLE: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("meta[property='og:title']").expect("valid selector: meta_title")
-});
-static SEL_TAG_LI: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("div.content-wrapper ul.list-inline li").expect("valid selector: tag_li")
-});
-static SEL_META_IMAGE: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("meta[property='og:image']").expect("valid selector: meta_image")
-});
-static SEL_PAGES: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("span[itemprop='numberOfPages']").expect("valid selector: pages")
-});
-static SEL_META_URL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("meta[property='og:url']").expect("valid selector: meta_url"));
-static SEL_CARD_GALLERY: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".card.card-gallery").expect("valid selector: card_gallery"));
-static SEL_INFO: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.info").expect("valid selector: info"));
-static SEL_CARD_IMG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("img.card-img-top").expect("valid selector: card_img"));
+static SEL_META_TITLE: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("meta[property='og:title']"));
+static SEL_TAG_LI: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("div.content-wrapper ul.list-inline li"));
+static SEL_META_IMAGE: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("meta[property='og:image']"));
+static SEL_PAGES: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("span[itemprop='numberOfPages']"));
+static SEL_META_URL: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("meta[property='og:url']"));
+static SEL_CARD_GALLERY: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector(".card.card-gallery"));
+static SEL_INFO: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.info"));
+static SEL_CARD_IMG: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("img.card-img-top"));
+
+#[cfg(test)]
+pub(crate) fn selectors_valid() -> bool {
+    [
+        &SEL_META_TITLE,
+        &SEL_TAG_LI,
+        &SEL_META_IMAGE,
+        &SEL_PAGES,
+        &SEL_META_URL,
+        &SEL_CARD_GALLERY,
+        &SEL_INFO,
+        &SEL_CARD_IMG,
+    ]
+    .iter()
+    .all(|s| s.is_some())
+}
 
 pub fn prune_search_html(html: &str) -> &str {
     let end_pos = html
@@ -110,7 +122,7 @@ pub fn prune_search_html(html: &str) -> &str {
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
@@ -121,7 +133,7 @@ pub fn prune_gallery_html(html: &str) -> &str {
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub fn prune_head_html(html: &str) -> &str {
@@ -129,15 +141,13 @@ pub fn prune_head_html(html: &str) -> &str {
         .find("</head>")
         .or_else(|| html.find("<body"))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 // --- Scraper Implementation ---
 
 pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
-    let title = document
-        .select(&SEL_META_TITLE)
-        .next()
+    let title = select_first(document, SEL_META_TITLE.as_ref())
         .and_then(|el| el.value().attr("content"))
         .ok_or_else(|| AppError::ScraperError {
             status: axum::http::StatusCode::NOT_FOUND,
@@ -145,14 +155,12 @@ pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<V
         })?
         .to_string();
 
-    let tags: Vec<String> = document
-        .select(&SEL_TAG_LI)
+    let tags: Vec<String> = select_all(document, SEL_TAG_LI.as_ref())
+        .into_iter()
         .map(|el| get_pururin_info(&el.text().collect::<String>()))
         .collect();
 
-    let cover = document
-        .select(&SEL_META_IMAGE)
-        .next()
+    let cover = select_first(document, SEL_META_IMAGE.as_ref())
         .and_then(|el| el.value().attr("content"))
         .unwrap_or("");
 
@@ -162,15 +170,11 @@ pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<V
         ".jpg".to_string()
     };
 
-    let total = document
-        .select(&SEL_PAGES)
-        .next()
+    let total = select_first(document, SEL_PAGES.as_ref())
         .and_then(|el| el.text().collect::<String>().trim().parse::<u32>().ok())
         .unwrap_or(0);
 
-    let id_str = document
-        .select(&SEL_META_URL)
-        .next()
+    let id_str = select_first(document, SEL_META_URL.as_ref())
         .and_then(|el| el.value().attr("content"))
         .and_then(|url| url.split('/').nth(4))
         .unwrap_or(book_id);
@@ -219,19 +223,22 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
 }
 
 pub(crate) fn parse_search_document(document: &Html) -> Vec<PururinSearchParity> {
-    let covers: Vec<String> = document
-        .select(&SEL_CARD_IMG)
+    let covers: Vec<String> = select_all(document, SEL_CARD_IMG.as_ref())
+        .into_iter()
         .filter_map(|el| el.value().attr("src").map(|s| s.to_string()))
         .collect();
 
-    let infos: Vec<String> = document
-        .select(&SEL_INFO)
+    let infos: Vec<String> = select_all(document, SEL_INFO.as_ref())
+        .into_iter()
         .map(|el| get_pururin_info(&el.text().collect::<String>()))
         .collect();
 
     let mut content = Vec::new();
 
-    for (index, abc) in document.select(&SEL_CARD_GALLERY).enumerate() {
+    for (index, abc) in select_all(document, SEL_CARD_GALLERY.as_ref())
+        .into_iter()
+        .enumerate()
+    {
         let title = abc.value().attr("title").unwrap_or("").to_string();
         let cover = covers.get(index).cloned();
 
@@ -299,9 +306,7 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
     let id_opt = {
         let document = Html::parse_document(pruned_html);
 
-        document
-            .select(&SEL_META_URL)
-            .next()
+        select_first(&document, SEL_META_URL.as_ref())
             .and_then(|el| el.value().attr("content"))
             .and_then(|url| url.split('/').nth(4))
             .map(|s| s.to_string())
@@ -312,9 +317,7 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
         Some(id) if !id.is_empty() => id,
         _ if pruned_html.len() < html_str.len() => {
             let full_doc = Html::parse_document(&html_str);
-            full_doc
-                .select(&SEL_META_URL)
-                .next()
+            select_first(&full_doc, SEL_META_URL.as_ref())
                 .and_then(|el| el.value().attr("content"))
                 .and_then(|url| url.split('/').nth(4))
                 .unwrap_or("")

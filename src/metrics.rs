@@ -28,8 +28,11 @@ pub static METRICS_DISK_WRITE: AtomicU64 = AtomicU64::new(0);
 pub static SYSTEM_TOTAL_MEM: AtomicU64 = AtomicU64::new(0);
 pub static SYSTEM_USED_MEM: AtomicU64 = AtomicU64::new(0);
 
+#[cfg_attr(
+    not(all(target_os = "linux", target_env = "gnu")),
+    allow(unused_variables)
+)]
 pub fn init_metrics(malloc_trim: bool) {
-    let _ = malloc_trim;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -66,10 +69,17 @@ pub fn init_metrics(malloc_trim: bool) {
             // 1b. Opt-in Linux glibc heap trimming: release unused pages back to the OS
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             if malloc_trim {
-                let _ = tokio::task::spawn_blocking(|| unsafe {
-                    libc::malloc_trim(0);
+                if let Err(err) = tokio::task::spawn_blocking(|| {
+                    // SAFETY: `libc::malloc_trim(0)` is a thread-safe glibc FFI call that releases
+                    // free top/arena heap pages back to the OS without holding Rust references.
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
                 })
-                .await;
+                .await
+                {
+                    tracing::warn!("malloc_trim worker join failed: {err}");
+                }
             }
 
             // Refresh process & system memory stats (only current process)

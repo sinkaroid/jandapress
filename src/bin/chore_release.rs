@@ -1,4 +1,15 @@
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::undocumented_unsafe_blocks,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+        clippy::clone_on_ref_ptr
+    )
+)]
 
 use std::fs;
 use std::path::Path;
@@ -15,8 +26,8 @@ struct SemverParts {
 impl SemverParts {
     fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let (core, suffix) = match trimmed.find('-') {
-            Some(idx) => (&trimmed[..idx], trimmed[idx..].to_owned()),
+        let (core, suffix) = match trimmed.split_once('-') {
+            Some((head, rest)) => (head, format!("-{rest}")),
             None => (trimmed, String::new()),
         };
 
@@ -123,13 +134,9 @@ fn replace_once_in_section(
         if in_section
             && !replaced
             && trimmed == match_line
-            && let Some(idx) = line.find(old_val)
+            && let Some((prefix, rest)) = line.split_once(old_val)
         {
-            let mut updated = String::with_capacity(line.len() + new_val.len());
-            updated.push_str(&line[..idx]);
-            updated.push_str(new_val);
-            updated.push_str(&line[idx + old_val.len()..]);
-            out.push(updated);
+            out.push(format!("{prefix}{new_val}{rest}"));
             replaced = true;
             continue;
         }
@@ -176,13 +183,9 @@ fn update_cargo_lock(content: &str, old_ver: &str, new_ver: &str) -> Result<Stri
             && is_jandapress
             && !replaced
             && trimmed == expected_ver_line
-            && let Some(idx) = line.find(old_ver)
+            && let Some((prefix, rest)) = line.split_once(old_ver)
         {
-            let mut updated = String::with_capacity(line.len() + new_ver.len());
-            updated.push_str(&line[..idx]);
-            updated.push_str(new_ver);
-            updated.push_str(&line[idx + old_ver.len()..]);
-            out.push(updated);
+            out.push(format!("{prefix}{new_ver}{rest}"));
             replaced = true;
             continue;
         }
@@ -202,7 +205,7 @@ fn update_cargo_lock(content: &str, old_ver: &str, new_ver: &str) -> Result<Stri
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut dry_run = false;
-    let mut explicit_version: Option<String> = None;
+    let mut explicit_version: Option<&str> = None;
 
     for arg in args {
         if arg == "--dry-run" || arg == "-n" {
@@ -213,7 +216,7 @@ fn run(args: &[String]) -> Result<(), String> {
         } else if arg.starts_with('-') {
             return Err(format!("Unknown flag: {arg}"));
         } else if explicit_version.is_none() {
-            explicit_version = Some(arg.clone());
+            explicit_version = Some(arg.as_str());
         } else {
             return Err(format!("Unexpected argument: {arg}"));
         }
@@ -228,7 +231,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let parsed_old = SemverParts::parse(&old_version)?;
 
     let new_version = match explicit_version {
-        Some(v) => SemverParts::parse(&v)?.format(),
+        Some(v) => SemverParts::parse(v)?.format(),
         None => parsed_old.bump_patch().format(),
     };
 

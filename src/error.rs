@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -76,13 +76,16 @@ impl IntoResponse for AppError {
                 let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(payload)).into_response();
 
                 let headers = response.headers_mut();
-                headers.insert("X-RateLimit-Limit", limit.to_string().parse().unwrap());
-                headers.insert(
-                    "X-RateLimit-Remaining",
-                    remaining.to_string().parse().unwrap(),
-                );
-                headers.insert("X-RateLimit-Reset", reset.to_string().parse().unwrap());
-                headers.insert("Retry-After", retry_after.to_string().parse().unwrap());
+                for (name, val) in [
+                    ("X-RateLimit-Limit", limit.to_string()),
+                    ("X-RateLimit-Remaining", remaining.to_string()),
+                    ("X-RateLimit-Reset", reset.to_string()),
+                    ("Retry-After", retry_after.to_string()),
+                ] {
+                    if let Ok(header_val) = HeaderValue::from_str(&val) {
+                        headers.insert(name, header_val);
+                    }
+                }
 
                 response
             }

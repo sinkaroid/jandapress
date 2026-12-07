@@ -185,7 +185,9 @@ pub async fn rate_limiter_middleware(
             message: "Too nasty, please slow down".to_string(),
         };
 
-        let mut res = Response::new(Body::from(serde_json::to_string(&payload).unwrap()));
+        let body = serde_json::to_vec(&payload)
+            .unwrap_or_else(|_| br#"{"message":"Too nasty, please slow down"}"#.to_vec());
+        let mut res = Response::new(Body::from(body));
         *res.status_mut() = StatusCode::TOO_MANY_REQUESTS;
 
         let headers = res.headers_mut();

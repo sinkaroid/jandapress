@@ -1,7 +1,9 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::THREEHENTAI_URL;
-use crate::utils::remove_non_numeric;
+use crate::utils::{
+    select_all, select_first, select_first_in, slice_utf8_clamped, static_selector,
+};
 use scraper::{Html, Selector};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -24,29 +26,38 @@ pub struct ThreehentaiSearchParity {
 
 use std::sync::LazyLock;
 
-static SEL_CANONICAL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("link[rel='canonical']").expect("valid selector: canonical"));
-static SEL_COVER: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(".main-cover, a.main-cover, #main-cover a, div.main-cover a")
-        .expect("valid selector: cover")
-});
-static SEL_D_HREF: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a[href*='/d/']").expect("valid selector: d_href"));
-static SEL_H1: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("h1").expect("valid selector: h1"));
-static SEL_FILTER_ELEM: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("span.filter-elem").expect("valid selector: filter_elem"));
-static SEL_SINGLE_THUMB: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("div.single-thumb-col img").expect("valid selector: single_thumb")
-});
-static SEL_TIME: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("time").expect("valid selector: time"));
-static SEL_DOUJIN: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.doujin").expect("valid selector: doujin"));
-static SEL_A: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a").expect("valid selector: a"));
-static SEL_TITLE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.title").expect("valid selector: title"));
+static SEL_CANONICAL: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("link[rel='canonical']"));
+static SEL_COVER: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector(".main-cover, a.main-cover, #main-cover a, div.main-cover a"));
+static SEL_D_HREF: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("a[href*='/d/']"));
+static SEL_H1: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("h1"));
+static SEL_FILTER_ELEM: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("span.filter-elem"));
+static SEL_SINGLE_THUMB: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("div.single-thumb-col img"));
+static SEL_TIME: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("time"));
+static SEL_DOUJIN: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.doujin"));
+static SEL_A: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("a"));
+static SEL_TITLE: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.title"));
+
+#[cfg(test)]
+pub(crate) fn selectors_valid() -> bool {
+    [
+        &SEL_CANONICAL,
+        &SEL_COVER,
+        &SEL_D_HREF,
+        &SEL_H1,
+        &SEL_FILTER_ELEM,
+        &SEL_SINGLE_THUMB,
+        &SEL_TIME,
+        &SEL_DOUJIN,
+        &SEL_A,
+        &SEL_TITLE,
+    ]
+    .iter()
+    .all(|s| s.is_some())
+}
 
 pub fn prune_search_html(html: &str) -> &str {
     let end_pos = html
@@ -58,7 +69,7 @@ pub fn prune_search_html(html: &str) -> &str {
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
@@ -71,14 +82,13 @@ pub fn prune_gallery_html(html: &str) -> &str {
         .or_else(|| html.find("id=\"footer\""))
         .or_else(|| html.find("class=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 // --- Scraper Implementation ---
 
 fn extract_id_from_href(href: &str) -> Option<String> {
-    if let Some(pos) = href.find("/d/") {
-        let after = &href[pos + 3..];
+    if let Some((_, after)) = href.split_once("/d/") {
         let id_part = after.split('/').next().unwrap_or("");
         let clean: String = id_part.chars().filter(|c| c.is_ascii_digit()).collect();
         if !clean.is_empty() {
@@ -90,7 +100,7 @@ fn extract_id_from_href(href: &str) -> Option<String> {
 
 fn extract_gallery_id_from_document(document: &Html) -> Option<String> {
     // 1. Check <link rel="canonical" href="...">
-    if let Some(el) = document.select(&SEL_CANONICAL).next()
+    if let Some(el) = select_first(document, SEL_CANONICAL.as_ref())
         && let Some(href) = el.value().attr("href")
         && let Some(id) = extract_id_from_href(href)
     {
@@ -98,7 +108,7 @@ fn extract_gallery_id_from_document(document: &Html) -> Option<String> {
     }
 
     // 2. Check main-cover link (.main-cover, a.main-cover, #main-cover a)
-    if let Some(el) = document.select(&SEL_COVER).next()
+    if let Some(el) = select_first(document, SEL_COVER.as_ref())
         && let Some(href) = el.value().attr("href")
         && let Some(id) = extract_id_from_href(href)
     {
@@ -106,7 +116,7 @@ fn extract_gallery_id_from_document(document: &Html) -> Option<String> {
     }
 
     // 3. Fallback: check any a with /d/ in href
-    for el in document.select(&SEL_D_HREF) {
+    for el in select_all(document, SEL_D_HREF.as_ref()) {
         if let Some(href) = el.value().attr("href")
             && let Some(id) = extract_id_from_href(href)
         {
@@ -118,9 +128,7 @@ fn extract_gallery_id_from_document(document: &Html) -> Option<String> {
 }
 
 pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<Value, AppError> {
-    let title = document
-        .select(&SEL_H1)
-        .next()
+    let title = select_first(document, SEL_H1.as_ref())
         .map(|el| el.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
@@ -131,8 +139,8 @@ pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<V
         id = extracted.parse::<i64>().unwrap_or(0);
     }
 
-    let tags: Vec<String> = document
-        .select(&SEL_FILTER_ELEM)
+    let mut tags_clean: Vec<String> = select_all(document, SEL_FILTER_ELEM.as_ref())
+        .into_iter()
         .map(|el| {
             let text = el.text().collect::<String>();
             // Clean tags: replace(/<[^>]*>/g, "").replace(/\n/g, "").trim()
@@ -140,15 +148,11 @@ pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<V
         })
         .collect();
 
-    // Slice last tag matching: tagsClean.slice(0, tagsClean.length - 1)
-    let tags_clean = if !tags.is_empty() {
-        tags[0..tags.len().saturating_sub(1)].to_vec()
-    } else {
-        Vec::new()
-    };
+    // Drop trailing element matching tagsClean.slice(0, tagsClean.length - 1)
+    tags_clean.pop();
 
-    let image_srcs: Vec<String> = document
-        .select(&SEL_SINGLE_THUMB)
+    let image_srcs: Vec<String> = select_all(document, SEL_SINGLE_THUMB.as_ref())
+        .into_iter()
         .filter_map(|el| {
             el.value()
                 .attr("data-src")
@@ -169,9 +173,7 @@ pub(crate) fn parse_gallery_document(document: &Html, book_id: &str) -> Result<V
         .map(|img| img.replace("t.", "."))
         .collect();
 
-    let upload_date = document
-        .select(&SEL_TIME)
-        .next()
+    let upload_date = select_first(document, SEL_TIME.as_ref())
         .map(|el| el.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
@@ -217,27 +219,28 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
 }
 
 pub(crate) fn parse_search_document(document: &Html) -> Vec<ThreehentaiSearchParity> {
-    let mut hrefs = Vec::new();
-    let mut titles_clean = Vec::new();
-
-    for el in document.select(&SEL_DOUJIN) {
-        if let Some(a) = el.select(&SEL_A).next()
-            && let Some(h) = a.value().attr("href")
-        {
-            hrefs.push(h.to_string());
-        }
-
-        if let Some(t_el) = el.select(&SEL_TITLE).next() {
-            let text = t_el.text().collect::<String>();
-            titles_clean.push(text.replace('\n', " ").trim().to_string());
-        }
-    }
-
     let mut content = Vec::new();
-    for (i, val) in hrefs.iter().enumerate() {
-        let id_str = remove_non_numeric(val);
-        let id = id_str.parse::<i64>().unwrap_or(0);
-        let title = titles_clean.get(i).cloned().unwrap_or_default();
+
+    for el in select_all(document, SEL_DOUJIN.as_ref()) {
+        let Some(id_str) = select_first_in(el, SEL_A.as_ref())
+            .and_then(|a| a.value().attr("href"))
+            .and_then(extract_id_from_href)
+        else {
+            continue;
+        };
+        let Ok(id) = id_str.parse::<i64>() else {
+            continue;
+        };
+
+        let title = select_first_in(el, SEL_TITLE.as_ref())
+            .map(|t_el| {
+                t_el.text()
+                    .collect::<String>()
+                    .replace('\n', " ")
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
 
         if id > 0 && !title.is_empty() {
             content.push(ThreehentaiSearchParity { title, id });
@@ -310,10 +313,11 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
 
     // Adaptive fallback: re-parse full HTML only if pruning actually truncated input
     let full_doc = Html::parse_document(&html_str);
-    let book = extract_gallery_id_from_document(&full_doc).ok_or_else(|| AppError::ScraperError {
-        status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        message: "Failed to resolve random gallery id".to_string(),
-    })?;
+    let book =
+        extract_gallery_id_from_document(&full_doc).ok_or_else(|| AppError::ScraperError {
+            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "Failed to resolve random gallery id".to_string(),
+        })?;
 
     parse_gallery_document(&full_doc, &book)
 }

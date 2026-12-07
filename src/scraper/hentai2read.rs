@@ -1,8 +1,9 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::HENTAI2READ_URL;
+use crate::utils::{select_all, slice_utf8_clamped, static_selector};
 use scraper::{Html, Selector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Serialize)]
@@ -32,14 +33,33 @@ pub struct Hentai2readSearchParity {
 
 use std::sync::LazyLock;
 
-static SEL_SCRIPT: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("script").expect("valid selector: script"));
-static SEL_TITLE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".title-text").expect("valid selector: title"));
-static SEL_IMG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("img").expect("valid selector: img"));
-static SEL_ID: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".overlay-title a").expect("valid selector: id"));
+static SEL_SCRIPT: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("script"));
+static SEL_TITLE: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector(".title-text"));
+static SEL_IMG: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("img"));
+static SEL_ID: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector(".overlay-title a"));
+
+#[cfg(test)]
+pub(crate) fn selectors_valid() -> bool {
+    [&SEL_SCRIPT, &SEL_TITLE, &SEL_IMG, &SEL_ID]
+        .iter()
+        .all(|s| s.is_some())
+}
+
+#[derive(Deserialize)]
+struct GDataJson {
+    #[serde(default)]
+    title: String,
+    #[serde(rename = "mainURL", default)]
+    main_url: String,
+    #[serde(rename = "currentURL", default)]
+    current_url: String,
+    #[serde(rename = "nextURL")]
+    next_url: Option<String>,
+    #[serde(rename = "previousURL")]
+    previous_url: Option<String>,
+    #[serde(default)]
+    images: Vec<String>,
+}
 
 pub fn prune_search_html(html: &str) -> &str {
     let end_pos = html
@@ -48,14 +68,13 @@ pub fn prune_search_html(html: &str) -> &str {
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub fn extract_gdata_raw(html: &str) -> Option<&str> {
-    let marker = "var gData =";
-    let start_pos = html.find(marker)? + marker.len();
-    let end_pos = html[start_pos..].find(';')? + start_pos;
-    Some(&html[start_pos..end_pos])
+    let (_, after_marker) = html.split_once("var gData =")?;
+    let (raw, _) = after_marker.split_once(';')?;
+    Some(raw)
 }
 
 // --- Scraper Implementation ---
@@ -68,15 +87,15 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
 
     let fast_json = extract_gdata_raw(&html_str)
         .map(|s| s.trim().replace('\'', "\""))
-        .and_then(|clean| serde_json::from_str::<Value>(&clean).ok());
+        .and_then(|clean| serde_json::from_str::<GDataJson>(&clean).ok());
 
-    let gdata_json = match fast_json {
+    let gdata = match fast_json {
         Some(val) => val,
         None => {
             // Adaptive fallback: parse full DOM with static selector
             let document = Html::parse_document(&html_str);
             let mut gdata_content = String::new();
-            for el in document.select(&SEL_SCRIPT) {
+            for el in select_all(&document, SEL_SCRIPT.as_ref()) {
                 let text = el.text().collect::<String>();
                 if text.contains("var gData =") {
                     gdata_content = text;
@@ -84,58 +103,44 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
                 }
             }
 
-            if gdata_content.is_empty() {
-                return Err(AppError::ScraperError {
-                    status: axum::http::StatusCode::NOT_FOUND,
-                    message: "var gData script not found in page".to_string(),
-                });
-            }
+            let raw = extract_gdata_raw(&gdata_content).ok_or_else(|| AppError::ScraperError {
+                status: axum::http::StatusCode::NOT_FOUND,
+                message: "var gData script not found in page".to_string(),
+            })?;
+            let clean = raw.trim().replace('\'', "\"");
 
-            let start_pos = gdata_content.find("var gData =").unwrap_or(0);
-            let mut slice = &gdata_content[start_pos..];
-            slice = &slice["var gData =".len()..];
-            let end_pos = slice.find(';').unwrap_or(slice.len());
-            let clean = slice[..end_pos].trim().replace('\'', "\"");
-
-            serde_json::from_str::<Value>(&clean).map_err(|err| AppError::ScraperError {
+            serde_json::from_str::<GDataJson>(&clean).map_err(|err| AppError::ScraperError {
                 status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("Failed to parse gData JSON: {:?}", err),
             })?
         }
     };
 
-    let title = gdata_json["title"].as_str().unwrap_or("").to_string();
-    let main_url = gdata_json["mainURL"].as_str().unwrap_or("").to_string();
-    let current_url = gdata_json["currentURL"].as_str().unwrap_or("").to_string();
-    let next_url = gdata_json["nextURL"].as_str().map(|s| s.to_string());
-    let previous_url = gdata_json["previousURL"].as_str().map(|s| s.to_string());
-
-    let mut images = Vec::new();
-    if let Some(imgs) = gdata_json["images"].as_array() {
-        for img in imgs {
-            if let Some(img_path) = img.as_str() {
-                images.push(format!(
-                    "https://cdn-ngocok-static.sinxdr.workers.dev/hentai{}",
-                    img_path
-                ));
-            }
-        }
-    }
+    let images: Vec<String> = gdata
+        .images
+        .into_iter()
+        .map(|img_path| {
+            format!(
+                "https://cdn-ngocok-static.sinxdr.workers.dev/hentai{}",
+                img_path
+            )
+        })
+        .collect();
 
     let id = format!("/{}/", book_id);
 
     let get_parity = Hentai2readGetParity {
-        title,
+        title: gdata.title,
         id,
         image: images,
     };
 
     let push_parity = Hentai2readGetPushParity {
         data: get_parity,
-        main_url,
-        current_url,
-        next_url,
-        previus_url: previous_url,
+        main_url: gdata.main_url,
+        current_url: gdata.current_url,
+        next_url: gdata.next_url,
+        previus_url: gdata.previous_url,
     };
 
     Ok(json!({
@@ -150,23 +155,22 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
 }
 
 fn parse_search_document(document: &Html) -> Vec<Hentai2readSearchParity> {
-    let titles: Vec<String> = document
-        .select(&SEL_TITLE)
+    let titles: Vec<String> = select_all(document, SEL_TITLE.as_ref())
+        .into_iter()
         .map(|el| el.text().collect::<String>().trim().to_string())
         .collect();
 
-    let img_srcs: Vec<String> = document
-        .select(&SEL_IMG)
+    let mut img_srcs = select_all(document, SEL_IMG.as_ref())
+        .into_iter()
         .filter_map(|el| {
             el.value()
                 .attr("data-src")
                 .or_else(|| el.value().attr("src"))
                 .map(|s| s.to_string())
-        })
-        .collect();
+        });
 
-    let ids: Vec<String> = document
-        .select(&SEL_ID)
+    let mut ids = select_all(document, SEL_ID.as_ref())
+        .into_iter()
         .filter_map(|el| {
             el.value().attr("href").map(|s| {
                 let mut cleaned = s
@@ -177,19 +181,18 @@ fn parse_search_document(document: &Html) -> Vec<Hentai2readSearchParity> {
                 }
                 cleaned
             })
-        })
-        .collect();
+        });
 
-    let mut content = Vec::new();
-    for (i, title) in titles.iter().enumerate() {
-        let cover_suffix = img_srcs.get(i).cloned().unwrap_or_default();
-        let id_clean = ids.get(i).cloned().unwrap_or_default();
+    let mut content = Vec::with_capacity(titles.len());
+    for title in titles {
+        let cover_suffix = img_srcs.next().unwrap_or_default();
+        let id_clean = ids.next().unwrap_or_default();
 
         content.push(Hentai2readSearchParity {
-            title: title.clone(),
+            title,
             cover: format!("{}{}", HENTAI2READ_URL, cover_suffix),
-            id: id_clean.clone(),
             link: format!("{}{}", HENTAI2READ_URL, id_clean),
+            id: id_clean,
             message: "Required chapter number is mandatory".to_string(),
         });
     }

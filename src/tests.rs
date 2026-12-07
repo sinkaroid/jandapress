@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use crate::config::Config;
     use crate::jandapress::JandaPress;
@@ -159,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_redis_connection_direct() {
-        let _ = crate::logger::init();
+        crate::logger::init();
         let config = Config::from_env();
         let janda = JandaPress::new(&config);
 
@@ -592,11 +593,15 @@ mod tests {
         );
         assert_eq!(
             hitomi::build_nozomi_url("female:bbw", "popular-month").as_deref(),
-            Some("https://ltn.gold-usergeneratedcontent.net/n/tag/popular/month/female%3Abbw-all.nozomi")
+            Some(
+                "https://ltn.gold-usergeneratedcontent.net/n/tag/popular/month/female%3Abbw-all.nozomi"
+            )
         );
         assert_eq!(
             hitomi::build_nozomi_url_with_lang("female:bbw", "japanese", "popular-week").as_deref(),
-            Some("https://ltn.gold-usergeneratedcontent.net/n/tag/popular/week/female%3Abbw-japanese.nozomi")
+            Some(
+                "https://ltn.gold-usergeneratedcontent.net/n/tag/popular/week/female%3Abbw-japanese.nozomi"
+            )
         );
         let (pos, neg) = hitomi::parse_search_tokens(
             r#"female:"sole female" language:japanese elf -netorare -female:"guro""#,
@@ -609,10 +614,7 @@ mod tests {
                 "elf".to_string()
             ]
         );
-        assert_eq!(
-            neg,
-            vec!["netorare".to_string(), "female:guro".to_string()]
-        );
+        assert_eq!(neg, vec!["netorare".to_string(), "female:guro".to_string()]);
     }
 
     #[tokio::test]
@@ -682,30 +684,57 @@ mod tests {
             .expect("hitomi btree popular-today search should succeed");
         assert_eq!(btree_sorted["success"], true);
         assert_eq!(btree_sorted["sort"], "popular-today");
-        assert!(!btree_sorted["data"].as_array().expect("sorted btree").is_empty());
+        assert!(
+            !btree_sorted["data"]
+                .as_array()
+                .expect("sorted btree")
+                .is_empty()
+        );
 
-        let combined_nozomi =
-            hitomi::scrape_search(&janda, "female:bbw language:japanese", 1, "popular-week", base)
-                .await
-                .expect("hitomi combined tag+language+sort search should succeed");
+        let combined_nozomi = hitomi::scrape_search(
+            &janda,
+            "female:bbw language:japanese",
+            1,
+            "popular-week",
+            base,
+        )
+        .await
+        .expect("hitomi combined tag+language+sort search should succeed");
         assert_eq!(combined_nozomi["success"], true);
-        assert!(combined_nozomi["source"]
-            .as_str()
-            .unwrap_or_default()
-            .ends_with("/n/tag/popular/week/female%3Abbw-japanese.nozomi"));
-        assert!(!combined_nozomi["data"].as_array().expect("combined nozomi").is_empty());
+        assert!(
+            combined_nozomi["source"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("/n/tag/popular/week/female%3Abbw-japanese.nozomi")
+        );
+        assert!(
+            !combined_nozomi["data"]
+                .as_array()
+                .expect("combined nozomi")
+                .is_empty()
+        );
 
         let mixed_intersect = hitomi::scrape_search(&janda, "female:bbw elf", 1, "date", base)
             .await
             .expect("hitomi mixed nozomi + btree intersection should succeed");
         assert_eq!(mixed_intersect["success"], true);
-        assert!(!mixed_intersect["data"].as_array().expect("mixed intersect").is_empty());
+        assert!(
+            !mixed_intersect["data"]
+                .as_array()
+                .expect("mixed intersect")
+                .is_empty()
+        );
 
         let unquoted_multi = hitomi::scrape_search(&janda, "female:sole female", 1, "date", base)
             .await
             .expect("hitomi unquoted multi-word tag fallback should succeed");
         assert_eq!(unquoted_multi["success"], true);
-        assert!(!unquoted_multi["data"].as_array().expect("unquoted multi").is_empty());
+        assert!(
+            !unquoted_multi["data"]
+                .as_array()
+                .expect("unquoted multi")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -957,5 +986,38 @@ mod tests {
             .unwrap();
         assert_eq!(forced_resp.text().await.unwrap(), "via-proxy");
         assert_eq!(proxy_hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_all_scraper_selectors_valid() {
+        assert!(asmhentai::selectors_valid());
+        assert!(hentai2read::selectors_valid());
+        assert!(hentaifox::selectors_valid());
+        assert!(pururin::selectors_valid());
+        assert!(simply_hentai::NEXT_DATA_SEL.is_some());
+        assert!(threehentai::selectors_valid());
+    }
+
+    #[tokio::test]
+    async fn test_threehentai_search_parses_real_id_without_domain_digit() {
+        let trimmed_html = r#"<div class="doujin-col"><div class="doujin flag flag-jpn"><a href="https://3hentai.net/d/809790" class="cover"><img class="lazy" data-src="https://s1.3hentai.net/d2532773/thumb.jpg" /><div class="title">[ちーまろん] 生徒会にも穴はある！</div></a></div><div class="doujin"><a href="/d/608979" class="cover"><div class="title">Relative Link Sample</div></a></div></div>"#;
+        let doc = scraper::Html::parse_document(trimmed_html);
+        let parsed = threehentai::parse_search_document(&doc);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, 809790);
+        assert_eq!(parsed[0].title, "[ちーまろん] 生徒会にも穴はある！");
+        assert_eq!(parsed[1].id, 608979);
+
+        let janda = get_test_janda();
+        let search_val = threehentai::scrape_search(&janda, "uniform", 2, "recent")
+            .await
+            .expect("3hentai search uniform page 2 failed");
+        let first_id = search_val["data"][0]["id"].as_i64().unwrap_or(0);
+        assert!(first_id > 0 && first_id < 3_000_000);
+        let gallery_val = threehentai::scrape_get(&janda, &first_id.to_string())
+            .await
+            .expect("3hentai get from search id failed");
+        assert_eq!(gallery_val["success"], true);
+        assert_eq!(gallery_val["data"]["id"], first_id);
     }
 }
