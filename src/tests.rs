@@ -997,4 +997,27 @@ mod tests {
         assert!(simply_hentai::NEXT_DATA_SEL.is_some());
         assert!(threehentai::selectors_valid());
     }
+
+    #[tokio::test]
+    async fn test_threehentai_search_parses_real_id_without_domain_digit() {
+        let trimmed_html = r#"<div class="doujin-col"><div class="doujin flag flag-jpn"><a href="https://3hentai.net/d/809790" class="cover"><img class="lazy" data-src="https://s1.3hentai.net/d2532773/thumb.jpg" /><div class="title">[ちーまろん] 生徒会にも穴はある！</div></a></div><div class="doujin"><a href="/d/608979" class="cover"><div class="title">Relative Link Sample</div></a></div></div>"#;
+        let doc = scraper::Html::parse_document(trimmed_html);
+        let parsed = threehentai::parse_search_document(&doc);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, 809790);
+        assert_eq!(parsed[0].title, "[ちーまろん] 生徒会にも穴はある！");
+        assert_eq!(parsed[1].id, 608979);
+
+        let janda = get_test_janda();
+        let search_val = threehentai::scrape_search(&janda, "uniform", 2, "recent")
+            .await
+            .expect("3hentai search uniform page 2 failed");
+        let first_id = search_val["data"][0]["id"].as_i64().unwrap_or(0);
+        assert!(first_id > 0 && first_id < 3_000_000);
+        let gallery_val = threehentai::scrape_get(&janda, &first_id.to_string())
+            .await
+            .expect("3hentai get from search id failed");
+        assert_eq!(gallery_val["success"], true);
+        assert_eq!(gallery_val["data"]["id"], first_id);
+    }
 }

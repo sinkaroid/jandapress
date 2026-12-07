@@ -2,8 +2,7 @@ use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::THREEHENTAI_URL;
 use crate::utils::{
-    remove_non_numeric, select_all, select_first, select_first_in, slice_utf8_clamped,
-    static_selector,
+    select_all, select_first, select_first_in, slice_utf8_clamped, static_selector,
 };
 use scraper::{Html, Selector};
 use serde::Serialize;
@@ -220,27 +219,28 @@ pub async fn scrape_get(janda: &JandaPress, book_id: &str) -> Result<Value, AppE
 }
 
 pub(crate) fn parse_search_document(document: &Html) -> Vec<ThreehentaiSearchParity> {
-    let mut hrefs = Vec::new();
-    let mut titles_clean = Vec::new();
+    let mut content = Vec::new();
 
     for el in select_all(document, SEL_DOUJIN.as_ref()) {
-        if let Some(a) = select_first_in(el, SEL_A.as_ref())
-            && let Some(h) = a.value().attr("href")
-        {
-            hrefs.push(h.to_string());
-        }
+        let Some(id_str) = select_first_in(el, SEL_A.as_ref())
+            .and_then(|a| a.value().attr("href"))
+            .and_then(extract_id_from_href)
+        else {
+            continue;
+        };
+        let Ok(id) = id_str.parse::<i64>() else {
+            continue;
+        };
 
-        if let Some(t_el) = select_first_in(el, SEL_TITLE.as_ref()) {
-            let text = t_el.text().collect::<String>();
-            titles_clean.push(text.replace('\n', " ").trim().to_string());
-        }
-    }
-
-    let mut content = Vec::new();
-    for (i, val) in hrefs.iter().enumerate() {
-        let id_str = remove_non_numeric(val);
-        let id = id_str.parse::<i64>().unwrap_or(0);
-        let title = titles_clean.get(i).cloned().unwrap_or_default();
+        let title = select_first_in(el, SEL_TITLE.as_ref())
+            .map(|t_el| {
+                t_el.text()
+                    .collect::<String>()
+                    .replace('\n', " ")
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
 
         if id > 0 && !title.is_empty() {
             content.push(ThreehentaiSearchParity { title, id });
