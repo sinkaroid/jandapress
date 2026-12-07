@@ -1,4 +1,16 @@
 #![recursion_limit = "512"]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::undocumented_unsafe_blocks,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+        clippy::clone_on_ref_ptr
+    )
+)]
 
 mod cache;
 mod config;
@@ -174,18 +186,27 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     info!("jandapress is running on port {}", config.port);
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app)
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::error!("Failed to bind server listener on {addr}: {err}");
+            return;
+        }
+    };
+    if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .unwrap();
+    {
+        tracing::error!("Server exited with error: {err}");
+    }
 }
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!("Failed to install Ctrl+C handler: {err}");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]

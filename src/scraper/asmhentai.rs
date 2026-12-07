@@ -1,7 +1,10 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::ASMHENTAI_URL;
-use crate::utils::remove_non_numeric;
+use crate::utils::{
+    remove_non_numeric, select_all, select_first, select_first_in, slice_utf8_clamped,
+    static_selector,
+};
 use scraper::{Html, Selector};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -24,28 +27,39 @@ pub struct AsmhentaiSearchParity {
 
 use std::sync::LazyLock;
 
-static SEL_COVER_A: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".cover a").expect("valid selector: cover_a"));
-static SEL_H1: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("h1").expect("valid selector: h1"));
-static SEL_TAG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("span.badge.tag").expect("valid selector: tag"));
-static SEL_FIRST_PAGES: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.pages").expect("valid selector: first_pages"));
-static SEL_FIRST_CHILD: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(":first-child").expect("valid selector: first_child"));
-static SEL_T_PAGES: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("input[id='t_pages']").expect("valid selector: t_pages"));
-static SEL_IMG_DATA_SRC: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("img[data-src]").expect("valid selector: img_data_src"));
-static SEL_H3: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.pages h3").expect("valid selector: h3"));
-static SEL_IMAGE_DIV: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.image").expect("valid selector: image_div"));
-static SEL_IMG: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("img").expect("valid selector: img"));
-static SEL_A: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a").expect("valid selector: a"));
+static SEL_COVER_A: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector(".cover a"));
+static SEL_H1: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("h1"));
+static SEL_TAG: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("span.badge.tag"));
+static SEL_FIRST_PAGES: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.pages"));
+static SEL_FIRST_CHILD: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector(":first-child"));
+static SEL_T_PAGES: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("input[id='t_pages']"));
+static SEL_IMG_DATA_SRC: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("img[data-src]"));
+static SEL_H3: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.pages h3"));
+static SEL_IMAGE_DIV: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("div.image"));
+static SEL_IMG: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("img"));
+static SEL_A: LazyLock<Option<Selector>> = LazyLock::new(|| static_selector("a"));
+
+#[cfg(test)]
+pub(crate) fn selectors_valid() -> bool {
+    [
+        &SEL_COVER_A,
+        &SEL_H1,
+        &SEL_TAG,
+        &SEL_FIRST_PAGES,
+        &SEL_FIRST_CHILD,
+        &SEL_T_PAGES,
+        &SEL_IMG_DATA_SRC,
+        &SEL_H3,
+        &SEL_IMAGE_DIV,
+        &SEL_IMG,
+        &SEL_A,
+    ]
+    .iter()
+    .all(|s| s.is_some())
+}
 
 pub fn prune_search_html(html: &str) -> &str {
     // Cut trailing DOM (pagination, footer, scripts, trackers) after search results
@@ -56,7 +70,7 @@ pub fn prune_search_html(html: &str) -> &str {
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub fn prune_gallery_html(html: &str) -> &str {
@@ -67,16 +81,14 @@ pub fn prune_gallery_html(html: &str) -> &str {
         .or_else(|| html.find("<footer"))
         .or_else(|| html.find("id=\"footer\""))
         .unwrap_or(html.len());
-    &html[..end_pos]
+    slice_utf8_clamped(html, 0, end_pos)
 }
 
 pub(crate) fn parse_get_document(
     document: &Html,
     fallback_book_id: &str,
 ) -> Option<AsmhentaiGetParity> {
-    let actual_id_path = document
-        .select(&SEL_COVER_A)
-        .next()
+    let actual_id_path = select_first(document, SEL_COVER_A.as_ref())
         .and_then(|el| el.value().attr("href"))
         .unwrap_or("");
 
@@ -90,14 +102,12 @@ pub(crate) fn parse_get_document(
         .parse::<i64>()
         .unwrap_or_else(|_| fallback_book_id.parse::<i64>().unwrap_or(0));
 
-    let title = document
-        .select(&SEL_H1)
-        .next()
+    let title = select_first(document, SEL_H1.as_ref())
         .map(|el| el.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
-    let tags_clean: Vec<String> = document
-        .select(&SEL_TAG)
+    let tags_clean: Vec<String> = select_all(document, SEL_TAG.as_ref())
+        .into_iter()
         .map(|el| {
             let text = el.text().collect::<String>();
             text.chars()
@@ -108,12 +118,9 @@ pub(crate) fn parse_get_document(
         })
         .collect();
 
-    let total_if_broken = document
-        .select(&SEL_FIRST_PAGES)
-        .next()
+    let total_if_broken = select_first(document, SEL_FIRST_PAGES.as_ref())
         .map(|el| {
-            el.select(&SEL_FIRST_CHILD)
-                .next()
+            select_first_in(el, SEL_FIRST_CHILD.as_ref())
                 .map(|first| first.text().collect::<String>())
                 .unwrap_or_default()
         })
@@ -121,23 +128,19 @@ pub(crate) fn parse_get_document(
 
     let actual_total = remove_non_numeric(&total_if_broken);
 
-    let total_val = document
-        .select(&SEL_T_PAGES)
-        .next()
+    let total_val = select_first(document, SEL_T_PAGES.as_ref())
         .and_then(|el| el.value().attr("value"))
         .unwrap_or(&actual_total);
     let total = total_val.parse::<u32>().unwrap_or(0);
 
-    let img = document
-        .select(&SEL_IMG_DATA_SRC)
-        .next()
+    let img = select_first(document, SEL_IMG_DATA_SRC.as_ref())
         .and_then(|el| el.value().attr("data-src"))
         .unwrap_or("");
 
     let image_url = img.replace("//", "https://");
 
-    let date: Vec<String> = document
-        .select(&SEL_H3)
+    let date: Vec<String> = select_all(document, SEL_H3.as_ref())
+        .into_iter()
         .map(|el| el.text().collect::<String>().trim().to_string())
         .collect();
 
@@ -152,11 +155,10 @@ pub(crate) fn parse_get_document(
         return None;
     }
 
-    let upload_date = if date.len() >= 2 {
-        date[1].clone()
-    } else {
-        "Unknown".to_string()
-    };
+    let upload_date = date
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "Unknown".to_string());
 
     Some(AsmhentaiGetParity {
         title,
@@ -171,18 +173,14 @@ pub(crate) fn parse_get_document(
 pub(crate) fn parse_search_document(document: &Html) -> Vec<AsmhentaiSearchParity> {
     let mut content = Vec::new();
 
-    for el in document.select(&SEL_IMAGE_DIV) {
-        let title_raw = el
-            .select(&SEL_IMG)
-            .next()
+    for el in select_all(document, SEL_IMAGE_DIV.as_ref()) {
+        let title_raw = select_first_in(el, SEL_IMG.as_ref())
             .and_then(|img| img.value().attr("alt"))
             .unwrap_or("");
 
         let title = title_raw.split('\n').next().unwrap_or("").to_string();
 
-        let href_raw = el
-            .select(&SEL_A)
-            .next()
+        let href_raw = select_first_in(el, SEL_A.as_ref())
             .and_then(|a| a.value().attr("href"))
             .unwrap_or("");
 
@@ -279,9 +277,7 @@ pub async fn scrape_random(janda: &JandaPress) -> Result<Value, AppError> {
 
     let book = {
         let resolve_book = |doc: &Html| -> String {
-            let actual_id_path = doc
-                .select(&SEL_COVER_A)
-                .next()
+            let actual_id_path = select_first(doc, SEL_COVER_A.as_ref())
                 .and_then(|el| el.value().attr("href"))
                 .unwrap_or("");
 

@@ -46,14 +46,12 @@ impl HitomiGg {
 
         let mut cases = HashSet::new();
         let mut cursor = js;
-        while let Some(pos) = cursor.find("case ") {
-            let after = &cursor[pos + 5..];
-            if let Some(colon) = after.find(':') {
-                let num_str = after[..colon].trim();
-                if let Ok(val) = num_str.parse::<u32>() {
+        while let Some((_, after)) = cursor.split_once("case ") {
+            if let Some((num_part, rest)) = after.split_once(':') {
+                if let Ok(val) = num_part.trim().parse::<u32>() {
                     cases.insert(val);
                 }
-                cursor = &after[colon + 1..];
+                cursor = rest;
             } else {
                 break;
             }
@@ -77,13 +75,11 @@ impl HitomiGg {
 
     /// Replicates `gg.s(h)` from `gg.js`: take last 3 hex chars `(..)(.)`, swap `m[2] + m[1]`.
     pub fn s(hash: &str) -> Option<u32> {
-        let len = hash.len();
-        if len < 3 {
-            return None;
-        }
-        let m1 = &hash[len - 3..len - 1];
-        let m2 = &hash[len - 1..len];
-        let swapped = format!("{}{}", m2, m1);
+        let mut rev = hash.chars().rev();
+        let c = rev.next()?;
+        let b = rev.next()?;
+        let a = rev.next()?;
+        let swapped = format!("{c}{a}{b}");
         u32::from_str_radix(&swapped, 16).ok()
     }
 }
@@ -212,29 +208,28 @@ where
 // --- Parsing & Binary B-Tree Helpers ---
 
 fn extract_quoted_field(src: &str, key: &str) -> Option<String> {
-    let pos = src.find(key)?;
-    let after = src[pos + key.len()..].trim_start();
+    let (_, rest) = src.split_once(key)?;
+    let after = rest.trim_start();
     let quote = after.chars().next()?;
     if quote != '\'' && quote != '"' {
         return None;
     }
-    let inner = &after[1..];
-    let end = inner.find(quote)?;
-    Some(inner[..end].to_string())
+    let inner = after.strip_prefix(quote)?;
+    let (val, _) = inner.split_once(quote)?;
+    Some(val.to_string())
 }
 
 fn extract_var_o(src: &str) -> Option<u8> {
-    let pos = src.find("var o = ")?;
-    let after = src[pos + 8..].trim_start();
+    let (_, rest) = src.split_once("var o = ")?;
+    let after = rest.trim_start();
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u8>().ok()
 }
 
 fn extract_branch_o(src: &str) -> Option<u8> {
-    let pos = src.find("break;")?;
-    let before = &src[..pos];
-    let eq_pos = before.rfind("o = ")?;
-    let after = before[eq_pos + 4..].trim();
+    let (before, _) = src.split_once("break;")?;
+    let (_, after_eq) = before.rsplit_once("o = ")?;
+    let after = after_eq.trim();
     let digits: String = after
         .trim_end_matches(';')
         .chars()
@@ -250,17 +245,13 @@ pub fn format_hitomi_upload_date(raw: &str) -> String {
     }
 
     // Normalize short PostgreSQL timezone offsets like "-06" or "+09" -> "-0600" / "+0900"
-    let normalized = if trimmed.len() >= 19 {
-        let bytes = trimmed.as_bytes();
-        let n = bytes.len();
-        if (bytes[n - 3] == b'+' || bytes[n - 3] == b'-')
-            && bytes[n - 2].is_ascii_digit()
-            && bytes[n - 1].is_ascii_digit()
-        {
-            format!("{}00", trimmed)
-        } else {
-            trimmed.to_string()
-        }
+    let normalized = if trimmed.len() >= 19
+        && let Some([sign, d1, d2]) = trimmed.as_bytes().last_chunk::<3>()
+        && (*sign == b'+' || *sign == b'-')
+        && d1.is_ascii_digit()
+        && d2.is_ascii_digit()
+    {
+        format!("{}00", trimmed)
     } else {
         trimmed.to_string()
     };
@@ -291,7 +282,7 @@ pub fn parse_gallery_info_js(raw: &str) -> Result<HitomiGalleryInfo, AppError> {
         .unwrap_or_else(|| {
             trimmed
                 .find('{')
-                .map(|idx| &trimmed[idx..])
+                .and_then(|idx| trimmed.get(idx..))
                 .unwrap_or(trimmed)
         })
         .trim_end_matches(';');
@@ -306,7 +297,11 @@ pub fn resolve_cdn_url(gg: &HitomiGg, file: &HitomiFile, preferred_ext: &str) ->
     let g = HitomiGg::s(&file.hash)?;
     let o = gg.m(g);
     let use_avif = preferred_ext.eq_ignore_ascii_case("avif") && file.hasavif.unwrap_or(0) == 1;
-    let (prefix, ext) = if use_avif { ("a", "avif") } else { ("w", "webp") };
+    let (prefix, ext) = if use_avif {
+        ("a", "avif")
+    } else {
+        ("w", "webp")
+    };
     let subdomain = format!("{}{}", prefix, 1 + o);
     Some(format!(
         "https://{}.{}/{}{}/{}.{}",
@@ -373,12 +368,19 @@ pub fn decode_btree_node(data: &[u8]) -> Option<HitomiBTreeNode> {
 
 pub fn hash_term(term: &str) -> [u8; 4] {
     let digest = Sha256::digest(term.as_bytes());
-    [digest[0], digest[1], digest[2], digest[3]]
+    let mut out = [0u8; 4];
+    if let Some(prefix) = digest.get(..4) {
+        out.copy_from_slice(prefix);
+    }
+    out
 }
 
 fn compare_key_prefix(key: &[u8], node_key: &[u8]) -> std::cmp::Ordering {
     let top = key.len().min(node_key.len());
-    key[..top].cmp(&node_key[..top])
+    match (key.get(..top), node_key.get(..top)) {
+        (Some(a), Some(b)) => a.cmp(b),
+        _ => std::cmp::Ordering::Equal,
+    }
 }
 
 pub fn locate_key_in_node(key: &[u8], node: &HitomiBTreeNode) -> (bool, usize) {
@@ -495,11 +497,7 @@ pub fn build_nozomi_url_with_lang(query: &str, language: &str, sort: &str) -> Op
     let s = sort.trim().to_lowercase();
     let lang_norm = {
         let l = language.trim().to_lowercase().replace('_', " ");
-        if l.is_empty() {
-            "all".to_string()
-        } else {
-            l
-        }
+        if l.is_empty() { "all".to_string() } else { l }
     };
     let encoded_lang = urlencoding::encode(&lang_norm);
 
@@ -600,9 +598,7 @@ async fn get_cached_gg(janda: &JandaPress) -> Result<HitomiGg, AppError> {
 
     let url = format!("{}/gg.js", HITOMI_LTN_URL);
     let res = janda
-        .send_with_direct_fallback(|client| {
-            client.get(&url).header(USER_AGENT, &janda.user_agent)
-        })
+        .send_with_direct_fallback(|client| client.get(&url).header(USER_AGENT, &janda.user_agent))
         .await?;
 
     if !res.status().is_success() {
@@ -641,9 +637,7 @@ async fn get_cached_index_version(janda: &JandaPress) -> Result<String, AppError
 
     let url = format!("{}/galleriesindex/version", HITOMI_LTN_URL);
     let res = janda
-        .send_with_direct_fallback(|client| {
-            client.get(&url).header(USER_AGENT, &janda.user_agent)
-        })
+        .send_with_direct_fallback(|client| client.get(&url).header(USER_AGENT, &janda.user_agent))
         .await?;
 
     if !res.status().is_success() {
@@ -658,7 +652,10 @@ async fn get_cached_index_version(janda: &JandaPress) -> Result<String, AppError
     Ok(ver)
 }
 
-async fn fetch_gallery_info(janda: &JandaPress, book_id: &str) -> Result<HitomiGalleryInfo, AppError> {
+async fn fetch_gallery_info(
+    janda: &JandaPress,
+    book_id: &str,
+) -> Result<HitomiGalleryInfo, AppError> {
     let url = format!("{}/galleries/{}.js", HITOMI_LTN_URL, book_id);
     let bytes = janda.fetch_body(&url).await?;
     let raw = String::from_utf8_lossy(&bytes);
@@ -701,8 +698,14 @@ async fn btree_search_term(
     version: &str,
     term: &str,
 ) -> Result<Vec<i64>, AppError> {
-    let index_url = format!("{}/galleriesindex/galleries.{}.index", HITOMI_LTN_URL, version);
-    let data_url = format!("{}/galleriesindex/galleries.{}.data", HITOMI_LTN_URL, version);
+    let index_url = format!(
+        "{}/galleriesindex/galleries.{}.index",
+        HITOMI_LTN_URL, version
+    );
+    let data_url = format!(
+        "{}/galleriesindex/galleries.{}.data",
+        HITOMI_LTN_URL, version
+    );
     let key = hash_term(term);
 
     let mut addr = 0u64;
@@ -753,13 +756,17 @@ async fn btree_search_term(
         return Ok(Vec::new());
     }
 
-    let num_ids = i32::from_be_bytes(buf[0..4].try_into().unwrap_or([0; 4]));
+    let Some(header) = buf.get(0..4).and_then(|s| s.try_into().ok()) else {
+        return Ok(Vec::new());
+    };
+    let num_ids = i32::from_be_bytes(header);
     if num_ids <= 0 {
         return Ok(Vec::new());
     }
     let expected_end = 4usize.saturating_add((num_ids as usize).saturating_mul(4));
     let slice_end = expected_end.min(buf.len());
-    Ok(decode_gallery_ids_be(&buf[4..slice_end]))
+    let payload = buf.get(4..slice_end).unwrap_or(&[]);
+    Ok(decode_gallery_ids_be(payload))
 }
 
 // --- Public Scraper Endpoints ---
@@ -854,7 +861,10 @@ pub async fn scrape_random(janda: &JandaPress, base_url: &str) -> Result<Value, 
     if !head_res.status().is_success() {
         return Err(AppError::ScraperError {
             status: head_res.status(),
-            message: format!("Failed to inspect Hitomi index-all.nozomi: {}", head_res.status()),
+            message: format!(
+                "Failed to inspect Hitomi index-all.nozomi: {}",
+                head_res.status()
+            ),
         });
     }
 
@@ -898,9 +908,7 @@ pub async fn scrape_random(janda: &JandaPress, base_url: &str) -> Result<Value, 
 
 async fn fetch_full_nozomi_ids(janda: &JandaPress, url: &str) -> Result<Vec<i64>, AppError> {
     let res = janda
-        .send_with_direct_fallback(|client| {
-            client.get(url).header(USER_AGENT, &janda.user_agent)
-        })
+        .send_with_direct_fallback(|client| client.get(url).header(USER_AGENT, &janda.user_agent))
         .await?;
 
     if res.status() == StatusCode::NOT_FOUND {
@@ -938,22 +946,23 @@ async fn resolve_term_ids(
 }
 
 fn try_combined_nozomi_url(positives: &[String], sort: &str) -> Option<String> {
-    if positives.len() == 1 {
-        return build_nozomi_url(&positives[0], sort);
-    }
-    if positives.len() == 2 {
-        if let Some(lang) = positives[0].strip_prefix("language:")
-            && !positives[1].starts_with("language:")
-        {
-            return build_nozomi_url_with_lang(&positives[1], lang, sort);
+    match positives {
+        [single] => build_nozomi_url(single, sort),
+        [first, second] => {
+            if let Some(lang) = first.strip_prefix("language:")
+                && !second.starts_with("language:")
+            {
+                return build_nozomi_url_with_lang(second, lang, sort);
+            }
+            if let Some(lang) = second.strip_prefix("language:")
+                && !first.starts_with("language:")
+            {
+                return build_nozomi_url_with_lang(first, lang, sort);
+            }
+            None
         }
-        if let Some(lang) = positives[1].strip_prefix("language:")
-            && !positives[0].starts_with("language:")
-        {
-            return build_nozomi_url_with_lang(&positives[0], lang, sort);
-        }
+        _ => None,
     }
-    None
 }
 
 async fn resolve_multi_term_ids(
@@ -1051,11 +1060,7 @@ async fn resolve_multi_term_ids(
 
     let start = page_idx * HITOMI_PAGE_SIZE;
     let end = (start + HITOMI_PAGE_SIZE).min(current_ids.len());
-    let page_ids = if start < current_ids.len() {
-        current_ids[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
+    let page_ids = current_ids.get(start..end).unwrap_or(&[]).to_vec();
 
     Ok((page_ids, String::new()))
 }
@@ -1086,7 +1091,7 @@ pub async fn scrape_search(
         && negatives.is_empty()
         && !trimmed.contains('"')
         && trimmed.matches(':').count() == 1
-        && positives[0].contains(':')
+        && positives.first().is_some_and(|p| p.contains(':'))
         && let Some(phrase_url) = build_nozomi_url(trimmed, sort)
     {
         let start = (page_idx * HITOMI_PAGE_SIZE * 4) as u64;
@@ -1100,7 +1105,11 @@ pub async fn scrape_search(
     }
 
     if source_url.is_empty() {
-        source_url = format!("{}/search.html?{}", HITOMI_URL, urlencoding::encode(trimmed));
+        source_url = format!(
+            "{}/search.html?{}",
+            HITOMI_URL,
+            urlencoding::encode(trimmed)
+        );
     }
 
     if ids.is_empty() {
@@ -1110,15 +1119,16 @@ pub async fn scrape_search(
         });
     }
 
+    let shared_ctx = Arc::new((janda.clone(), base_url.to_string()));
     let sem = Arc::new(Semaphore::new(HITOMI_MAX_CONCURRENT_GALLERIES));
     let mut join_set = JoinSet::new();
     for (idx, gid) in ids.iter().copied().enumerate() {
-        let janda_clone = janda.clone();
-        let sem_clone = sem.clone();
-        let base_clone = base_url.to_string();
+        let ctx_clone = Arc::clone(&shared_ctx);
+        let sem_clone = Arc::clone(&sem);
         join_set.spawn(async move {
+            let (janda_ref, base_ref) = ctx_clone.as_ref();
             let _permit = sem_clone.acquire().await.ok();
-            let info = fetch_gallery_info(&janda_clone, &gid.to_string()).await.ok()?;
+            let info = fetch_gallery_info(janda_ref, &gid.to_string()).await.ok()?;
             let id = if info.id > 0 { info.id } else { gid };
             Some((
                 idx,
@@ -1127,7 +1137,7 @@ pub async fn scrape_search(
                     id,
                     r#type: info.media_type.unwrap_or_else(|| "doujinshi".to_string()),
                     language: info.language.unwrap_or_else(|| "Unknown".to_string()),
-                    cover: build_proxy_url(&base_clone, id, 1, "webp"),
+                    cover: build_proxy_url(base_ref, id, 1, "webp"),
                     link: format!("{}/galleries/{}.html", HITOMI_URL, id),
                 },
             ))

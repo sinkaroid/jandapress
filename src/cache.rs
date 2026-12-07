@@ -15,24 +15,6 @@ pub struct CacheManager {
     ttl: Duration,
 }
 
-fn mask_redis_url(url: &str) -> String {
-    if let Some(start_idx) = url.find("://") {
-        let scheme = &url[..start_idx + 3];
-        let rest = &url[start_idx + 3..];
-        if let Some(at_idx) = rest.find('@') {
-            let auth_part = &rest[..at_idx];
-            let host_part = &rest[at_idx..]; // "@host:port..."
-            if let Some(colon_idx) = auth_part.find(':') {
-                let username = &auth_part[..colon_idx];
-                return format!("{}{}:******{}", scheme, username, host_part);
-            } else {
-                return format!("{}******{}", scheme, host_part);
-            }
-        }
-    }
-    url.to_string()
-}
-
 impl CacheManager {
     pub fn new(redis_url: Option<&str>, expire_hours: u64) -> Self {
         let ttl = Duration::from_secs(expire_hours * 3600);
@@ -40,7 +22,7 @@ impl CacheManager {
         let backend = if let Some(url) = redis_url {
             info!(
                 "Initializing Redis cache backend with url: {}",
-                mask_redis_url(url)
+                crate::config::sanitize_url_credentials(url)
             );
             let cfg = RedisConfig {
                 url: Some(url.to_string()),

@@ -70,10 +70,12 @@ pub fn sanitize_url_credentials(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(mut parsed) => {
             if parsed.password().is_some() {
-                let _ = parsed.set_password(Some("***"));
+                // Best-effort credential masking for redacted logging output.
+                parsed.set_password(Some("***")).ok();
             }
             if !parsed.username().is_empty() {
-                let _ = parsed.set_username("***");
+                // Best-effort username masking for redacted logging output.
+                parsed.set_username("***").ok();
             }
             parsed.to_string()
         }
@@ -98,11 +100,14 @@ fn parse_timeout_secs(raw: Option<String>, name: &str, default: u64) -> Result<u
 
 fn clean_env_val(val: String) -> String {
     let trimmed = val.trim();
-    if ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
-        || (trimmed.starts_with('"') && trimmed.ends_with('"')))
-        && trimmed.len() >= 2
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
     {
-        return trimmed[1..trimmed.len() - 1].to_string();
+        return inner.to_string();
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner.to_string();
     }
     trimmed.to_string()
 }
@@ -113,8 +118,8 @@ fn parse_bool_env(val: &str) -> bool {
 
 impl Config {
     pub fn from_env() -> Self {
-        // Load .env file if it exists (for local development)
-        let _ = dotenvy::dotenv();
+        // Load .env file if it exists (for local development; missing .env is non-fatal).
+        dotenvy::dotenv().ok();
 
         let port = env::var("PORT")
             .ok()
@@ -168,19 +173,37 @@ impl Config {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
-        Self::from_env_parts(
+        match Self::from_env_parts(
             |key| env::var(key).ok(),
             port,
             jandapress_graphql,
-            redis_url,
+            redis_url.clone(),
             expire_cache,
-            nhentai_api_key,
-            user_agent,
+            nhentai_api_key.clone(),
+            user_agent.clone(),
             malloc_trim,
-            public_base_url,
+            public_base_url.clone(),
             false,
-        )
-        .expect("adaptive config loading must not fail")
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                warn!("{err}; falling back to direct default timeouts");
+                Self {
+                    port,
+                    jandapress_graphql,
+                    redis_url,
+                    expire_cache,
+                    nhentai_api_key,
+                    user_agent,
+                    malloc_trim,
+                    public_base_url,
+                    proxy_url: None,
+                    proxy_media: false,
+                    upstream_connect_timeout: Duration::from_secs(10),
+                    upstream_timeout: Duration::from_secs(15),
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -189,9 +212,7 @@ impl Config {
         F: Fn(&str) -> Option<String>,
     {
         let non_empty = |k: &str| -> Option<String> {
-            get(k)
-                .map(clean_env_val)
-                .filter(|s| !s.trim().is_empty())
+            get(k).map(clean_env_val).filter(|s| !s.trim().is_empty())
         };
         let port = non_empty("PORT")
             .and_then(|p| p.parse::<u16>().ok())

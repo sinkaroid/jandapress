@@ -3,6 +3,7 @@ use crate::config::{Config, sanitize_url_credentials};
 use crate::error::AppError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{NoProxy, Proxy, StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,10 +98,7 @@ impl JandaPress {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_with_proxy_no_proxy(
-        config: &Config,
-        no_proxy_list: Option<&str>,
-    ) -> Self {
+    pub(crate) fn new_with_proxy_no_proxy(config: &Config, no_proxy_list: Option<&str>) -> Self {
         let client = base_client_builder(config).build().unwrap_or_default();
         let proxy_client = build_proxy_client_with_no_proxy(config, no_proxy_list);
 
@@ -129,12 +127,8 @@ impl JandaPress {
                     nhentai_headers.insert(AUTHORIZATION, val);
                     auth_type = "Key";
                 }
-                let prefix = if trimmed.len() >= 6 {
-                    &trimmed[..6]
-                } else {
-                    trimmed
-                };
-                format!("{}...({})", prefix, trimmed.len())
+                let prefix: String = trimmed.chars().take(6).collect();
+                format!("{}...({})", prefix, trimmed.chars().count())
             }
             _ => "none".to_string(),
         };
@@ -403,16 +397,28 @@ impl JandaPress {
 
         let result = match self
             .send_with_direct_fallback(|client| {
-                client.get("https://ipwho.is/").timeout(Duration::from_secs(3))
+                client
+                    .get("https://ipwho.is/")
+                    .timeout(Duration::from_secs(3))
             })
             .await
         {
             Ok(res) if res.status().is_success() => {
-                if let Ok(json) = res.json::<Value>().await
-                    && json["success"].as_bool().unwrap_or(false)
+                #[derive(Deserialize)]
+                struct IpWhoResponse {
+                    #[serde(default)]
+                    success: bool,
+                    #[serde(default)]
+                    country: String,
+                    #[serde(default)]
+                    region: String,
+                }
+
+                if let Ok(info) = res.json::<IpWhoResponse>().await
+                    && info.success
                 {
-                    let country = json["country"].as_str().unwrap_or("").trim();
-                    let region = json["region"].as_str().unwrap_or("").trim();
+                    let country = info.country.trim();
+                    let region = info.region.trim();
                     if !country.is_empty() && !region.is_empty() {
                         format!("{}, {}", country, region)
                     } else {
@@ -450,9 +456,7 @@ impl JandaPress {
         }
 
         let is_healthy = match self
-            .send_with_direct_fallback(|client| {
-                client.get(url).timeout(Duration::from_secs(5))
-            })
+            .send_with_direct_fallback(|client| client.get(url).timeout(Duration::from_secs(5)))
             .await
         {
             Ok(res) => {

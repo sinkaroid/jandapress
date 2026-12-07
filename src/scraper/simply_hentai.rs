@@ -1,23 +1,68 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::{SIMPLY_HENTAI_PROXIFIED_URL, SIMPLY_HENTAI_URL};
+use crate::utils::{select_first, static_selector};
 use axum::http::StatusCode;
 use scraper::{Html, Selector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-static NEXT_DATA_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("script#__NEXT_DATA__").expect("valid selector: __NEXT_DATA__")
-});
+pub(crate) static NEXT_DATA_SEL: LazyLock<Option<Selector>> =
+    LazyLock::new(|| static_selector("script#__NEXT_DATA__"));
 
 pub fn extract_next_data(html: &str) -> Option<&str> {
     let marker = html
         .find("id=\"__NEXT_DATA__\"")
         .or_else(|| html.find("id='__NEXT_DATA__'"))?;
-    let content_start = html[marker..].find('>')? + marker + 1;
-    let content_end = html[content_start..].find("</script>")? + content_start;
-    Some(html[content_start..content_end].trim())
+    let after_marker = html.get(marker..)?;
+    let (_, after_gt) = after_marker.split_once('>')?;
+    let (content, _) = after_gt.split_once("</script>")?;
+    Some(content.trim())
+}
+
+#[derive(Deserialize)]
+struct NextDataRoot {
+    props: Option<NextDataProps>,
+}
+
+#[derive(Deserialize)]
+struct NextDataProps {
+    #[serde(rename = "pageProps")]
+    page_props: Option<NextDataPageProps>,
+}
+
+#[derive(Deserialize)]
+struct NextDataPageProps {
+    data: Option<NextDataGallery>,
+    meta: Option<NextDataMeta>,
+}
+
+#[derive(Deserialize)]
+struct NextDataMeta {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NextDataGallery {
+    pages: Option<Vec<NextDataPage>>,
+    tags: Option<Vec<NextDataSlug>>,
+    language: Option<NextDataSlug>,
+}
+
+#[derive(Deserialize)]
+struct NextDataPage {
+    sizes: Option<NextDataPageSizes>,
+}
+
+#[derive(Deserialize)]
+struct NextDataPageSizes {
+    full: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NextDataSlug {
+    slug: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -46,23 +91,21 @@ pub async fn scrape_get(janda: &JandaPress, book_path: &str) -> Result<Value, Ap
 
     // 1. Fast path: zero-DOM string slice extraction
     let fast_json = extract_next_data(&html_str)
-        .and_then(|raw_json| serde_json::from_str::<Value>(raw_json).ok());
+        .and_then(|raw_json| serde_json::from_str::<NextDataRoot>(raw_json).ok());
 
-    let json_val = match fast_json {
+    let parsed = match fast_json {
         Some(val) => val,
         None => {
             // 2. Adaptive fallback: full DOM parse with LazyLock selector
             let document = Html::parse_document(&html_str);
-            let script_content = document
-                .select(&NEXT_DATA_SEL)
-                .next()
+            let script_content = select_first(&document, NEXT_DATA_SEL.as_ref())
                 .map(|el| el.text().collect::<String>())
                 .ok_or_else(|| AppError::ScraperError {
                     status: StatusCode::NOT_FOUND,
                     message: "script#__NEXT_DATA__ not found".to_string(),
                 })?;
 
-            serde_json::from_str::<Value>(&script_content).map_err(|err| {
+            serde_json::from_str::<NextDataRoot>(&script_content).map_err(|err| {
                 AppError::ScraperError {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     message: format!("Failed to parse __NEXT_DATA__ JSON: {:?}", err),
@@ -72,36 +115,37 @@ pub async fn scrape_get(janda: &JandaPress, book_path: &str) -> Result<Value, Ap
     };
 
     // Navigate to pageProps data
-    let data = &json_val["props"]["pageProps"]["data"];
+    let page_props =
+        parsed
+            .props
+            .and_then(|p| p.page_props)
+            .ok_or_else(|| AppError::ScraperError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "Failed to read props.pageProps".to_string(),
+            })?;
+    let title = page_props.meta.and_then(|m| m.title).unwrap_or_default();
+    let data = page_props.data.ok_or_else(|| AppError::ScraperError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Failed to read props.pageProps.data.pages".to_string(),
+    })?;
+    let pages = data.pages.ok_or_else(|| AppError::ScraperError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "Failed to read props.pageProps.data.pages".to_string(),
+    })?;
 
-    let pages = data["pages"]
-        .as_array()
-        .ok_or_else(|| AppError::ScraperError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "Failed to read props.pageProps.data.pages".to_string(),
-        })?;
+    let images: Vec<String> = pages
+        .into_iter()
+        .filter_map(|p| p.sizes.and_then(|s| s.full))
+        .collect();
 
-    let mut images = Vec::new();
-    for p in pages {
-        if let Some(img_url) = p["sizes"]["full"].as_str() {
-            images.push(img_url.to_string());
-        }
-    }
+    let tags: Vec<String> = data
+        .tags
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| t.slug)
+        .collect();
 
-    let mut tags = Vec::new();
-    if let Some(tags_val) = data["tags"].as_array() {
-        for t in tags_val {
-            if let Some(slug) = t["slug"].as_str() {
-                tags.push(slug.to_string());
-            }
-        }
-    }
-
-    let language = data["language"]["slug"].as_str().unwrap_or("").to_string();
-    let title = json_val["props"]["pageProps"]["meta"]["title"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let language = data.language.and_then(|l| l.slug).unwrap_or_default();
 
     let id = format!("/{}", book_path);
 
