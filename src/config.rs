@@ -1,6 +1,10 @@
 use std::env;
+use std::fmt;
+use std::time::Duration;
+use tracing::warn;
+use url::Url;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub port: u16,
     pub jandapress_graphql: bool,
@@ -10,6 +14,86 @@ pub struct Config {
     pub user_agent: String,
     pub malloc_trim: bool,
     pub public_base_url: Option<String>,
+    pub proxy_url: Option<String>,
+    pub proxy_media: bool,
+    pub upstream_connect_timeout: Duration,
+    pub upstream_timeout: Duration,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("port", &self.port)
+            .field("jandapress_graphql", &self.jandapress_graphql)
+            .field(
+                "redis_url",
+                &self.redis_url.as_deref().map(sanitize_url_credentials),
+            )
+            .field("expire_cache", &self.expire_cache)
+            .field(
+                "nhentai_api_key",
+                &self.nhentai_api_key.as_ref().map(|_| "***"),
+            )
+            .field("user_agent", &self.user_agent)
+            .field("malloc_trim", &self.malloc_trim)
+            .field("public_base_url", &self.public_base_url)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(sanitize_url_credentials),
+            )
+            .field("proxy_media", &self.proxy_media)
+            .field("upstream_connect_timeout", &self.upstream_connect_timeout)
+            .field("upstream_timeout", &self.upstream_timeout)
+            .finish()
+    }
+}
+
+/// Validates an upstream proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed =
+        Url::parse(trimmed).map_err(|_| "Invalid PROXY_URL: must be a valid URL".to_owned())?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return Err(format!(
+            "Invalid PROXY_URL scheme '{scheme}': expected http, https, socks5, or socks5h"
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("Invalid PROXY_URL: missing proxy host".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Masks user/password credentials in URLs before logging or debugging.
+pub fn sanitize_url_credentials(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            if !parsed.username().is_empty() {
+                let _ = parsed.set_username("***");
+            }
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
+
+fn parse_timeout_secs(raw: Option<String>, name: &str, default: u64) -> Result<u64, String> {
+    match raw {
+        Some(val) => {
+            let secs = val
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid {name}: '{val}' must be a positive integer"))?;
+            if secs == 0 {
+                return Err(format!("Invalid {name}: must be greater than 0"));
+            }
+            Ok(secs)
+        }
+        None => Ok(default),
+    }
 }
 
 fn clean_env_val(val: String) -> String {
@@ -84,7 +168,8 @@ impl Config {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
-        Self {
+        Self::from_env_parts(
+            |key| env::var(key).ok(),
             port,
             jandapress_graphql,
             redis_url,
@@ -93,7 +178,137 @@ impl Config {
             user_agent,
             malloc_trim,
             public_base_url,
-        }
+            false,
+        )
+        .expect("adaptive config loading must not fail")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_env_vars_checked<F>(get: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |k: &str| -> Option<String> {
+            get(k)
+                .map(clean_env_val)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let port = non_empty("PORT")
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(3000);
+        let jandapress_graphql = non_empty("JANDAPRESS_GRAPHQL")
+            .map(|val| parse_bool_env(&val))
+            .unwrap_or(true);
+        let redis_url = non_empty("REDIS_URL");
+        let expire_cache = non_empty("EXPIRE_CACHE")
+            .and_then(|val| val.parse::<u64>().ok())
+            .unwrap_or(1);
+        let nhentai_api_key = non_empty("NHENTAI_API_KEY");
+        let user_agent = non_empty("USER_AGENT").unwrap_or_else(|| {
+            format!(
+                "jandapress/{} Rust/{}",
+                env!("CARGO_PKG_VERSION"),
+                env!("CARGO_PKG_RUST_VERSION")
+            )
+        });
+        let malloc_trim = non_empty("MALLOC_TRIM")
+            .map(|val| parse_bool_env(&val))
+            .unwrap_or(false);
+        let public_base_url = non_empty("PUBLIC_BASE_URL")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        Self::from_env_parts(
+            get,
+            port,
+            jandapress_graphql,
+            redis_url,
+            expire_cache,
+            nhentai_api_key,
+            user_agent,
+            malloc_trim,
+            public_base_url,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_env_parts<F>(
+        get: F,
+        port: u16,
+        jandapress_graphql: bool,
+        redis_url: Option<String>,
+        expire_cache: u64,
+        nhentai_api_key: Option<String>,
+        user_agent: String,
+        malloc_trim: bool,
+        public_base_url: Option<String>,
+        strict: bool,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| -> Option<String> {
+            get(key)
+                .map(clean_env_val)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        let raw_proxy = non_empty("PROXY_URL").or_else(|| non_empty("JANDAPRESS_PROXY_URL"));
+        let proxy_url = match raw_proxy.as_deref().map(validate_proxy_url).transpose() {
+            Ok(val) => val,
+            Err(err) if strict => return Err(err),
+            Err(err) => {
+                warn!("{err}; ignoring PROXY_URL and running in direct HTTP mode");
+                None
+            }
+        };
+
+        let proxy_media = non_empty("PROXY_MEDIA")
+            .map(|v| parse_bool_env(&v))
+            .unwrap_or(false);
+
+        let connect_secs = match parse_timeout_secs(
+            non_empty("UPSTREAM_CONNECT_TIMEOUT_SECS"),
+            "UPSTREAM_CONNECT_TIMEOUT_SECS",
+            10,
+        ) {
+            Ok(secs) => secs,
+            Err(err) if strict => return Err(err),
+            Err(err) => {
+                warn!("{err}; falling back to default 10s");
+                10
+            }
+        };
+
+        let timeout_secs = match parse_timeout_secs(
+            non_empty("UPSTREAM_TIMEOUT_SECS"),
+            "UPSTREAM_TIMEOUT_SECS",
+            15,
+        ) {
+            Ok(secs) => secs,
+            Err(err) if strict => return Err(err),
+            Err(err) => {
+                warn!("{err}; falling back to default 15s");
+                15
+            }
+        };
+
+        Ok(Self {
+            port,
+            jandapress_graphql,
+            redis_url,
+            expire_cache,
+            nhentai_api_key,
+            user_agent,
+            malloc_trim,
+            public_base_url,
+            proxy_url,
+            proxy_media,
+            upstream_connect_timeout: Duration::from_secs(connect_secs),
+            upstream_timeout: Duration::from_secs(timeout_secs),
+        })
     }
 }
 

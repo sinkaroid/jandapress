@@ -1,20 +1,33 @@
 use crate::cache::CacheManager;
-use crate::config::Config;
+use crate::config::{Config, sanitize_url_credentials};
 use crate::error::AppError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::{NoProxy, Proxy, StatusCode};
 use serde_json::Value;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::middleware::RateLimitState;
 use crate::scraper::hitomi::HitomiCache;
 
+const PROXY_COOLDOWN_SECS: u64 = 60;
+
+enum ProxyAttempt {
+    Response(reqwest::Response),
+    Blocked(reqwest::Response),
+    Unavailable,
+}
+
 #[derive(Clone)]
 pub struct JandaPress {
     pub client: reqwest::Client,
+    proxy_client: Option<reqwest::Client>,
+    pub proxy_media: bool,
+    proxy_cooldown_until: Arc<AtomicU64>,
+    proxy_tripped: Arc<AtomicBool>,
     pub cache: CacheManager,
     #[allow(dead_code)]
     pub nhentai_api_key: Option<String>,
@@ -27,17 +40,78 @@ pub struct JandaPress {
     simply_hentai_mock_cache: Arc<RwLock<Option<(Instant, bool)>>>,
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn base_client_builder(config: &Config) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(config.upstream_connect_timeout)
+        .read_timeout(config.upstream_timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(60))
+        .gzip(true)
+        .deflate(true)
+}
+
+pub(crate) fn build_proxy_client_with_no_proxy(
+    config: &Config,
+    no_proxy_list: Option<&str>,
+) -> Option<reqwest::Client> {
+    let proxy_url = config.proxy_url.as_deref()?;
+    let mut proxy = match Proxy::all(proxy_url) {
+        Ok(p) => p,
+        Err(err) => {
+            warn!("Failed to parse proxy URL ({err}); running in direct HTTP mode");
+            return None;
+        }
+    };
+    if let Some(list) = no_proxy_list {
+        proxy = proxy.no_proxy(NoProxy::from_string(list));
+    }
+    match base_client_builder(config).proxy(proxy).build() {
+        Ok(client) => {
+            info!(
+                "Upstream proxy enabled (direct HTTP fallback on failure): {}",
+                sanitize_url_credentials(proxy_url)
+            );
+            Some(client)
+        }
+        Err(err) => {
+            warn!("Failed to initialize proxy HTTP client ({err}); running in direct HTTP mode");
+            None
+        }
+    }
+}
+
 impl JandaPress {
     pub fn new(config: &Config) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(60))
-            .gzip(true)
-            .deflate(true)
-            .build()
-            .unwrap_or_default();
+        let client = base_client_builder(config).build().unwrap_or_default();
+        let proxy_client =
+            build_proxy_client_with_no_proxy(config, Some("localhost,127.0.0.1,::1"));
 
+        Self::from_clients(config, client, proxy_client)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_proxy_no_proxy(
+        config: &Config,
+        no_proxy_list: Option<&str>,
+    ) -> Self {
+        let client = base_client_builder(config).build().unwrap_or_default();
+        let proxy_client = build_proxy_client_with_no_proxy(config, no_proxy_list);
+
+        Self::from_clients(config, client, proxy_client)
+    }
+
+    fn from_clients(
+        config: &Config,
+        client: reqwest::Client,
+        proxy_client: Option<reqwest::Client>,
+    ) -> Self {
         let cache = CacheManager::new(config.redis_url.as_deref(), config.expire_cache);
         let rate_limit = RateLimitState::new();
 
@@ -71,6 +145,10 @@ impl JandaPress {
 
         Self {
             client,
+            proxy_client,
+            proxy_media: config.proxy_media,
+            proxy_cooldown_until: Arc::new(AtomicU64::new(0)),
+            proxy_tripped: Arc::new(AtomicBool::new(false)),
             cache,
             nhentai_api_key: config.nhentai_api_key.clone(),
             user_agent: config.user_agent.clone(),
@@ -81,6 +159,106 @@ impl JandaPress {
             server_location_cache: Arc::new(RwLock::new(None)),
             simply_hentai_mock_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Executes a scraper/API request via `PROXY_URL` when healthy, falling back to direct HTTP
+    /// with a 60s circuit-breaker cooldown if the proxy fails or returns 407, and falling back
+    /// once per request if the target returns 403/451/503 against the proxy IP.
+    pub async fn send_with_direct_fallback<F>(
+        &self,
+        build_req: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        match self.try_send_via_proxy(&build_req).await {
+            ProxyAttempt::Response(resp) => Ok(resp),
+            ProxyAttempt::Blocked(proxy_resp) => match build_req(&self.client).send().await {
+                Ok(direct_resp) => Ok(direct_resp),
+                Err(_) => Ok(proxy_resp),
+            },
+            ProxyAttempt::Unavailable => build_req(&self.client).send().await,
+        }
+    }
+
+    /// Executes media CDN requests directly first for minimal latency and zero proxy bandwidth
+    /// waste, falling back to `PROXY_URL` only if direct fails or returns 403/451/503 (or always
+    /// proxying first when `PROXY_MEDIA=true`).
+    pub async fn send_direct_with_proxy_fallback<F>(
+        &self,
+        build_req: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        if self.proxy_media {
+            return self.send_with_direct_fallback(build_req).await;
+        }
+
+        match build_req(&self.client).send().await {
+            Ok(resp) if !matches!(resp.status().as_u16(), 403 | 451 | 503) => Ok(resp),
+            Ok(direct_resp) => match self.try_send_via_proxy(&build_req).await {
+                ProxyAttempt::Response(resp) | ProxyAttempt::Blocked(resp) => Ok(resp),
+                ProxyAttempt::Unavailable => Ok(direct_resp),
+            },
+            Err(direct_err) => match self.try_send_via_proxy(&build_req).await {
+                ProxyAttempt::Response(resp) | ProxyAttempt::Blocked(resp) => Ok(resp),
+                ProxyAttempt::Unavailable => Err(direct_err),
+            },
+        }
+    }
+
+    async fn try_send_via_proxy<F>(&self, build_req: &F) -> ProxyAttempt
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        let Some(proxy_client) = self.proxy_client.as_ref() else {
+            return ProxyAttempt::Unavailable;
+        };
+        let now = now_unix_secs();
+        if now < self.proxy_cooldown_until.load(Ordering::Relaxed) {
+            return ProxyAttempt::Unavailable;
+        }
+
+        match build_req(proxy_client).send().await {
+            Ok(resp) if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+                self.trip_proxy_cooldown(now, "proxy returned 407 Proxy Authentication Required");
+                ProxyAttempt::Unavailable
+            }
+            Ok(resp) => {
+                if self.proxy_tripped.swap(false, Ordering::Relaxed) {
+                    self.proxy_cooldown_until.store(0, Ordering::Relaxed);
+                    info!("Upstream proxy recovered; resuming proxied routing");
+                }
+                if matches!(resp.status().as_u16(), 403 | 451 | 503) {
+                    ProxyAttempt::Blocked(resp)
+                } else {
+                    ProxyAttempt::Response(resp)
+                }
+            }
+            Err(err) => {
+                self.trip_proxy_cooldown(now, &err.to_string());
+                ProxyAttempt::Unavailable
+            }
+        }
+    }
+
+    fn trip_proxy_cooldown(&self, now_secs: u64, reason: &str) {
+        self.proxy_cooldown_until.store(
+            now_secs.saturating_add(PROXY_COOLDOWN_SECS),
+            Ordering::Relaxed,
+        );
+        if !self.proxy_tripped.swap(true, Ordering::Relaxed) {
+            warn!(
+                "Upstream proxy unavailable ({reason}); falling back to direct for {PROXY_COOLDOWN_SECS}s"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_proxy_in_cooldown(&self) -> bool {
+        self.proxy_tripped.load(Ordering::Relaxed)
+            && now_unix_secs() < self.proxy_cooldown_until.load(Ordering::Relaxed)
     }
 
     /// Resolve the external base URL (PUBLIC_BASE_URL or X-Forwarded-Proto + Host) for proxied image URLs.
@@ -124,10 +302,7 @@ impl JandaPress {
 
     pub async fn simulate_nhentai_request(&self, target: &str) -> Result<Value, AppError> {
         let res = self
-            .client
-            .get(target)
-            .headers(self.nhentai_headers())
-            .send()
+            .send_with_direct_fallback(|client| client.get(target).headers(self.nhentai_headers()))
             .await?;
 
         if !res.status().is_success() {
@@ -155,10 +330,9 @@ impl JandaPress {
 
         info!("Fetching from source: {}", url);
         let res = self
-            .client
-            .get(url)
-            .header(USER_AGENT, &self.user_agent)
-            .send()
+            .send_with_direct_fallback(|client| {
+                client.get(url).header(USER_AGENT, &self.user_agent)
+            })
             .await?;
 
         if !res.status().is_success() {
@@ -228,10 +402,9 @@ impl JandaPress {
         }
 
         let result = match self
-            .client
-            .get("https://ipwho.is/")
-            .timeout(Duration::from_secs(3))
-            .send()
+            .send_with_direct_fallback(|client| {
+                client.get("https://ipwho.is/").timeout(Duration::from_secs(3))
+            })
             .await
         {
             Ok(res) if res.status().is_success() => {
@@ -277,10 +450,9 @@ impl JandaPress {
         }
 
         let is_healthy = match self
-            .client
-            .get(url)
-            .timeout(Duration::from_secs(5))
-            .send()
+            .send_with_direct_fallback(|client| {
+                client.get(url).timeout(Duration::from_secs(5))
+            })
             .await
         {
             Ok(res) => {

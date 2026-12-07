@@ -27,11 +27,13 @@ pub struct HentaifoxSearchParity {
 
 // --- Helper Functions ---
 
-pub async fn hentai_fox_predicted_extension(client: &reqwest::Client, base_url: &str) -> String {
+pub async fn hentai_fox_predicted_extension(janda: &JandaPress, base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     for ext in [".jpg", ".webp", ".png"] {
         let probe_url = format!("{}/1{}", base, ext);
-        if let Ok(res) = client.head(&probe_url).send().await
+        if let Ok(res) = janda
+            .send_direct_with_proxy_fallback(|client| client.head(&probe_url))
+            .await
             && res.status().is_success()
         {
             return ext.to_string();
@@ -318,7 +320,7 @@ async fn build_gallery_response(
             .unwrap_or(".jpg")
             .to_string()
     } else {
-        hentai_fox_predicted_extension(&janda.client, &parameter_img2).await
+        hentai_fox_predicted_extension(janda, &parameter_img2).await
     };
 
     let mut image = Vec::with_capacity(page_count as usize);

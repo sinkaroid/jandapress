@@ -600,10 +600,9 @@ async fn get_cached_gg(janda: &JandaPress) -> Result<HitomiGg, AppError> {
 
     let url = format!("{}/gg.js", HITOMI_LTN_URL);
     let res = janda
-        .client
-        .get(&url)
-        .header(USER_AGENT, &janda.user_agent)
-        .send()
+        .send_with_direct_fallback(|client| {
+            client.get(&url).header(USER_AGENT, &janda.user_agent)
+        })
         .await?;
 
     if !res.status().is_success() {
@@ -642,10 +641,9 @@ async fn get_cached_index_version(janda: &JandaPress) -> Result<String, AppError
 
     let url = format!("{}/galleriesindex/version", HITOMI_LTN_URL);
     let res = janda
-        .client
-        .get(&url)
-        .header(USER_AGENT, &janda.user_agent)
-        .send()
+        .send_with_direct_fallback(|client| {
+            client.get(&url).header(USER_AGENT, &janda.user_agent)
+        })
         .await?;
 
     if !res.status().is_success() {
@@ -673,13 +671,15 @@ async fn fetch_range_bytes(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, AppError> {
+    let range_header = format!("bytes={}-{}", start, end);
     let res = janda
-        .client
-        .get(url)
-        .header(USER_AGENT, &janda.user_agent)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .header("Range", format!("bytes={}-{}", start, end))
-        .send()
+        .send_with_direct_fallback(|client| {
+            client
+                .get(url)
+                .header(USER_AGENT, &janda.user_agent)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .header("Range", &range_header)
+        })
         .await?;
 
     if res.status() == StatusCode::RANGE_NOT_SATISFIABLE || res.status() == StatusCode::NOT_FOUND {
@@ -842,12 +842,13 @@ pub async fn scrape_get(
 pub async fn scrape_random(janda: &JandaPress, base_url: &str) -> Result<Value, AppError> {
     let index_url = format!("{}/index-all.nozomi", HITOMI_LTN_URL);
     let head_res = janda
-        .client
-        .get(&index_url)
-        .header(USER_AGENT, &janda.user_agent)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .header("Range", "bytes=0-3")
-        .send()
+        .send_with_direct_fallback(|client| {
+            client
+                .get(&index_url)
+                .header(USER_AGENT, &janda.user_agent)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .header("Range", "bytes=0-3")
+        })
         .await?;
 
     if !head_res.status().is_success() {
@@ -897,10 +898,9 @@ pub async fn scrape_random(janda: &JandaPress, base_url: &str) -> Result<Value, 
 
 async fn fetch_full_nozomi_ids(janda: &JandaPress, url: &str) -> Result<Vec<i64>, AppError> {
     let res = janda
-        .client
-        .get(url)
-        .header(USER_AGENT, &janda.user_agent)
-        .send()
+        .send_with_direct_fallback(|client| {
+            client.get(url).header(USER_AGENT, &janda.user_agent)
+        })
         .await?;
 
     if res.status() == StatusCode::NOT_FOUND {
@@ -1182,11 +1182,12 @@ pub async fn proxy_image(
         })?;
 
     let mut upstream = janda
-        .client
-        .get(&primary_url)
-        .header("Referer", "https://hitomi.la/")
-        .header(USER_AGENT, &janda.user_agent)
-        .send()
+        .send_direct_with_proxy_fallback(|client| {
+            client
+                .get(&primary_url)
+                .header("Referer", "https://hitomi.la/")
+                .header(USER_AGENT, &janda.user_agent)
+        })
         .await?;
 
     if !upstream.status().is_success()
@@ -1194,11 +1195,12 @@ pub async fn proxy_image(
         && let Some(fallback_url) = resolve_cdn_url(&gg, file, "webp")
     {
         upstream = janda
-            .client
-            .get(&fallback_url)
-            .header("Referer", "https://hitomi.la/")
-            .header(USER_AGENT, &janda.user_agent)
-            .send()
+            .send_direct_with_proxy_fallback(|client| {
+                client
+                    .get(&fallback_url)
+                    .header("Referer", "https://hitomi.la/")
+                    .header(USER_AGENT, &janda.user_agent)
+            })
             .await?;
     }
 
