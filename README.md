@@ -77,6 +77,7 @@ Some tests may fail in CI environments because certain doujin websites restrict 
 - Objects are normalized and reassembled to support extensibility.
 - Unified interface supporting **get**, **search**, and **random** methods.
 - Pure scraping, only nhentai which uses official API endpoint.
+- Optional upstream proxy (`http`, `https`, `socks5`, `socks5h`) with 60s circuit-breaker direct-HTTP fallback and direct-first Hitomi image streaming.
 
 ## Prerequisites
 
@@ -110,7 +111,12 @@ EXPIRE_CACHE = 1
 NHENTAI_API_KEY = "some_nice_key"
 
 # optional custom user agent for upstream requests
-USER_AGENT = "jandapress/10.6.3 Rust/1.96.0"
+USER_AGENT = "yourCustomApp/version Rust/1.96.0"
+
+# optional upstream HTTP/HTTPS/SOCKS5 proxy (falls back to direct HTTP on failure/407 with 60s cooldown)
+# PROXY_URL = "http://user:pass@proxy.example.com:45050"
+# optional: route Hitomi/CDN media through PROXY_URL first (default: false = direct-first)
+# PROXY_MEDIA = false
 ```
 
 ### Docker
@@ -171,6 +177,16 @@ Connect your `jandapress` container or local instance using the default password
 ```env
 REDIS_URL='redis://default:jandapress@localhost:6379'
 ```
+
+### Upstream proxy
+
+> [!TIP]
+> `PROXY_URL` is **optional** — omit or comment it out for 100% direct HTTP requests, or set it (`PROXY_URL` / `JANDAPRESS_PROXY_URL`) to route upstream scraper/API traffic without a host-wide VPN.
+
+- **Protocol-agnostic single URL**: Supports `http://`, `https://`, `socks5://`, and `socks5h://` (`socks5h://` resolves target hostnames on the proxy side, useful when local DNS blocks upstream domains).
+- **Adaptive fallback to direct HTTP**: No startup connectivity probe is performed (proxies can die or recover at any time). If `PROXY_URL` goes unreachable, times out, or returns `407` at runtime, scraper/API requests trip a 60s cooldown and immediately fall back to direct HTTP, automatically resuming proxy routing once it recovers. If a target site blocks the proxy exit IP (`403` / `451` / `503`), that request falls back once via direct HTTP without tripping the global cooldown.
+- **Direct-first Hitomi image streaming (`PROXY_MEDIA=false`)**: `/hitomi/image/{book}/{file}` (including `.avif` → `.webp` fallback) and HentaiFox CDN probes connect directly first (`Server -> CDN`) for minimal latency and zero proxy bandwidth waste, falling back to `PROXY_URL` only if direct CDN access fails or returns `403` / `451` / `503`. Set `PROXY_MEDIA=true` to force proxy-first for media.
+- **Loopback isolation & credential masking**: Loopback hosts (`localhost`, `127.0.0.1`, `::1`) bypass `PROXY_URL`, startup logs mask embedded credentials (`http://***:***@proxy.example.com:45050`), and malformed `PROXY_URL` values log a warning and fall back to direct HTTP rather than aborting startup.
 
 ### Manual
 
@@ -323,12 +339,14 @@ The missing piece of hitomi - https://sinkaroid.github.io/jandapress/#GET/hitomi
 
 #### HitomiResolver
 
+> [!TIP]
+>
+> All of these paths and categories always **resolve by gallery ID** through `galleries/{id}.js` and the canonical URL `https://hitomi.la/galleries/{id}.html`. You do not need to parse the category or the long slug—just take the trailing numeric ID before `.html` (e.g., `3831620` or `4348921`) and pass it to `/hitomi/get?book={id}`.
+
 Hitomi gallery URLs often contain category paths (`/doujinshi/`, `/cg/`, `/manga/`, `/gamecg/`, `/imageset/`) along with multi-language _percent-encoded_ slugs such as:
 
 - `https://hitomi.la/doujinshi/fate-rewrite-...-%ED%95%9C%EA%B5%AD%EC%96%B4-3831620.html`
 - `https://hitomi.la/cg/ishtar-night-raid-%E6%97%A5%E6%9C%AC%E8%AA%9E-4348921.html`
-
-All of these paths and categories always **resolve by gallery ID** through `galleries/{id}.js` and the canonical URL `https://hitomi.la/galleries/{id}.html`. You do not need to parse the category or the long slug—just take the trailing numeric ID before `.html` (e.g., `3831620` or `4348921`) and pass it to `/hitomi/get?book={id}`.
 
 ### Pururin
 

@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/li
 
 WORKDIR /usr/src/jandapress
 COPY . .
-RUN cargo build --release
+RUN cargo build --release --locked --bin jandapress
 
 # Runtime stage
 FROM debian:bookworm-slim

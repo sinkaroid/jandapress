@@ -1,8 +1,9 @@
 [package]
 name = "jandapress"
-version = "10.7.1"
+version = "10.7.3"
 edition = "2024"
 rust-version = "1.96.0"
+default-run = "jandapress"
 
 [dependencies]
 # Async Runtime & Web Server
@@ -18,9 +19,10 @@ dashmap = "6.0"
 chrono = "0.4"
 
 # Scraping & HTTP Clients
-reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "stream"] }
+reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "stream", "socks"] }
 scraper = "0.27"
 sha2 = "0.10"
+url = "2"
 
 # Caching
 moka = { version = "0.12", features = ["future"] } # bounded in-memory cache
