@@ -38,16 +38,114 @@ jobs:
         run: |
           cat > dist/index.html << 'EOF'
           <!DOCTYPE html>
-          <html>
+          <html lang="en">
             <head>
               <title>JandaPress API - Playground</title>
               <meta charset="utf-8"/>
               <meta name="viewport" content="width=device-width, initial-scale=1">
               <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@scalar/themes@latest/style.css">
+              <style>
+                body { margin: 0; font-family: system-ui, -apple-system, sans-serif; }
+                .jp-bar { position: sticky; top: 0; z-index: 1000; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; background: #18181b; color: #f4f4f5; border-bottom: 1px solid #27272a; }
+                .jp-bar label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #d4d4d8; }
+                .jp-bar input { padding: 6px 10px; border-radius: 6px; border: 1px solid #3f3f46; background: #09090b; color: #f4f4f5; font-size: 13px; }
+                .jp-bar input.jp-url { width: 260px; max-width: 100%; }
+                .jp-bar input.jp-key { width: 180px; max-width: 100%; }
+                .jp-bar button { padding: 6px 12px; border-radius: 6px; border: 1px solid #3f3f46; background: #27272a; color: #f4f4f5; font-size: 13px; cursor: pointer; }
+                .jp-bar button.jp-apply { background: #e11d48; border-color: #e11d48; }
+                .jp-bar button:hover { filter: brightness(1.1); }
+                .jp-status { font-size: 12px; color: #a1a1aa; }
+                .jp-status.err { color: #fda4af; }
+              </style>
             </head>
             <body>
-              <script id="api-reference" data-url="./openapi.json"></script>
+              <form id="jp-config-form" class="jp-bar">
+                <label for="jp-base-url">Base URL
+                  <input id="jp-base-url" class="jp-url" type="url" placeholder="http://localhost:3000" required />
+                </label>
+                <label for="jp-auth-key">Auth Key
+                  <input id="jp-auth-key" class="jp-key" type="password" placeholder="Optional (JANDAPRESS_AUTH)" autocomplete="off" />
+                </label>
+                <button type="button" id="jp-toggle-key" aria-label="Show or hide auth key">Show</button>
+                <button type="submit" class="jp-apply">Apply</button>
+                <button type="button" id="jp-reset">Reset</button>
+                <span id="jp-status" class="jp-status"></span>
+              </form>
+              <div id="app"></div>
               <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+              <script>
+                (function () {
+                  const URL_KEY = 'jandapress_playground_base_url';
+                  const AUTH_KEY = 'jandapress_playground_auth_key';
+                  const defaultUrl = 'http://localhost:3000';
+
+                  const normalizeBaseUrl = (raw) => {
+                    const trimmed = (raw || '').trim().replace(/\/+$/, '');
+                    if (!/^https?:\/\/.+/i.test(trimmed)) return null;
+                    return trimmed;
+                  };
+
+                  const savedUrl = normalizeBaseUrl(localStorage.getItem(URL_KEY)) || defaultUrl;
+                  const savedKey = (localStorage.getItem(AUTH_KEY) || '').trim();
+
+                  const form = document.getElementById('jp-config-form');
+                  const urlInput = document.getElementById('jp-base-url');
+                  const keyInput = document.getElementById('jp-auth-key');
+                  const toggleBtn = document.getElementById('jp-toggle-key');
+                  const resetBtn = document.getElementById('jp-reset');
+                  const statusEl = document.getElementById('jp-status');
+
+                  urlInput.value = savedUrl;
+                  keyInput.value = savedKey;
+                  statusEl.textContent = savedKey ? 'Target: ' + savedUrl + ' (auth enabled)' : 'Target: ' + savedUrl;
+
+                  toggleBtn.addEventListener('click', () => {
+                    const showing = keyInput.type === 'text';
+                    keyInput.type = showing ? 'password' : 'text';
+                    toggleBtn.textContent = showing ? 'Show' : 'Hide';
+                  });
+
+                  form.addEventListener('submit', (e) => {
+                    e.preventDefault();
+                    const normalized = normalizeBaseUrl(urlInput.value);
+                    if (!normalized) {
+                      statusEl.textContent = 'Base URL must start with http:// or https://';
+                      statusEl.className = 'jp-status err';
+                      return;
+                    }
+                    localStorage.setItem(URL_KEY, normalized);
+                    const key = keyInput.value.trim();
+                    if (key) {
+                      localStorage.setItem(AUTH_KEY, key);
+                    } else {
+                      localStorage.removeItem(AUTH_KEY);
+                    }
+                    window.location.reload();
+                  });
+
+                  resetBtn.addEventListener('click', () => {
+                    localStorage.removeItem(URL_KEY);
+                    localStorage.removeItem(AUTH_KEY);
+                    window.location.reload();
+                  });
+
+                  const config = {
+                    url: './openapi.json',
+                    servers: [{ url: savedUrl, description: 'Custom server' }],
+                  };
+                  if (savedKey) {
+                    config.authentication = {
+                      preferredSecurityScheme: 'bearerAuth',
+                      securitySchemes: {
+                        bearerAuth: { token: savedKey },
+                        apiKeyHeader: { value: savedKey },
+                        apiKeyQuery: { value: savedKey },
+                      },
+                    };
+                  }
+                  Scalar.createApiReference('#app', config);
+                })();
+              </script>
             </body>
           </html>
           EOF
