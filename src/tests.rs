@@ -160,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_redis_connection_direct() {
-        crate::logger::init();
+        crate::logger::init(false);
         let config = Config::from_env();
         let janda = JandaPress::new(&config);
 
@@ -1019,5 +1019,357 @@ mod tests {
             .expect("3hentai get from search id failed");
         assert_eq!(gallery_val["success"], true);
         assert_eq!(gallery_val["data"]["id"], first_id);
+    }
+
+    #[tokio::test]
+    async fn test_optional_jandapress_auth_and_openapi_spec() {
+        use crate::routes::doc;
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build test HTTP client");
+
+        // 1. Default unset / whitespace JANDAPRESS_AUTH => None, ENABLE_DEBUG_LOG => false
+        let empty_cfg = Config::from_env_vars_checked(|_| None).expect("default config");
+        assert!(empty_cfg.jandapress_auth.is_none());
+        assert!(!empty_cfg.enable_debug_log);
+
+        for (raw, expected) in [
+            ("false", false),
+            ("true", true),
+            ("TRUE", true),
+            ("1", true),
+            ("0", false),
+        ] {
+            let mut dbg_env = HashMap::new();
+            dbg_env.insert("ENABLE_DEBUG_LOG", raw.to_owned());
+            let cfg = Config::from_env_vars_checked(|k| dbg_env.get(k).cloned())
+                .expect("debug log config");
+            assert_eq!(cfg.enable_debug_log, expected, "ENABLE_DEBUG_LOG={raw}");
+        }
+
+        let mut blank = HashMap::new();
+        blank.insert("JANDAPRESS_AUTH", "   ".to_owned());
+        let blank_cfg =
+            Config::from_env_vars_checked(|k| blank.get(k).cloned()).expect("blank auth config");
+        assert!(blank_cfg.jandapress_auth.is_none());
+
+        let no_auth_janda = JandaPress::new(&empty_cfg);
+        let no_auth_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind no-auth test listener");
+        let no_auth_addr = no_auth_listener.local_addr().expect("no-auth local addr");
+        let no_auth_app = crate::build_app(no_auth_janda, true);
+        let no_auth_server = tokio::spawn(async move {
+            if let Err(err) = axum::serve(no_auth_listener, no_auth_app).await {
+                tracing::warn!("no-auth test server error: {err}");
+            }
+        });
+        let no_auth_base = format!("http://{no_auth_addr}");
+
+        assert_eq!(
+            client
+                .post(format!("{no_auth_base}/graphql"))
+                .json(&serde_json::json!({ "query": "{ __typename }" }))
+                .send()
+                .await
+                .expect("no-auth graphql POST")
+                .status(),
+            200
+        );
+        assert_ne!(
+            client
+                .get(format!("{no_auth_base}/nhentai/get?book=577774"))
+                .send()
+                .await
+                .expect("no-auth nhentai get")
+                .status(),
+            401
+        );
+        no_auth_server.abort();
+
+        // 2. Auth enabled => secret retained, redacted in Debug, enforced on production build_app router
+        let secret = "jandapress";
+        let mut auth_env = HashMap::new();
+        auth_env.insert("JANDAPRESS_AUTH", secret.to_owned());
+        let auth_cfg =
+            Config::from_env_vars_checked(|k| auth_env.get(k).cloned()).expect("auth config");
+        assert_eq!(auth_cfg.jandapress_auth.as_deref(), Some(secret));
+        let dbg = format!("{:?}", auth_cfg);
+        assert!(dbg.contains("jandapress_auth: Some(\"***\")"));
+        assert!(!dbg.contains(&format!("jandapress_auth: Some(\"{secret}\")")));
+
+        let auth_janda = JandaPress::new(&auth_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind auth test listener");
+        let addr = listener.local_addr().expect("auth local addr");
+        let app = crate::build_app(auth_janda, true);
+        let server = tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, app).await {
+                tracing::warn!("auth test server error: {err}");
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // Public routes remain accessible without auth
+        for (path, expected_status) in [
+            ("/", 200u16),
+            ("/metrics", 200),
+            ("/doc", 200),
+            ("/playground", 200),
+            ("/g/577774", 301),
+            ("/p/47226", 301),
+            ("/h/59026", 301),
+            ("/a/308830", 301),
+        ] {
+            let res = client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .expect("public route request");
+            assert_eq!(
+                res.status().as_u16(),
+                expected_status,
+                "public route {path} should stay open"
+            );
+            if path == "/playground" {
+                let html = res.text().await.expect("playground html");
+                assert!(html.contains("jp-config-form"));
+                assert!(html.contains("jp-base-url"));
+                assert!(html.contains("jp-auth-key"));
+                assert!(html.contains("targetOrigin"));
+                assert!(!html.contains("startsWith(savedUrl)"));
+            }
+        }
+
+        // Real Hitomi media proxy path bypasses auth and streams real image bytes
+        let img_res = client
+            .get(format!("{base}/hitomi/image/4381173/1.webp"))
+            .send()
+            .await
+            .expect("hitomi image proxy request");
+        assert_eq!(img_res.status(), 200);
+        assert!(
+            img_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("image/"))
+        );
+        let img_bytes = img_res.bytes().await.expect("hitomi image bytes");
+        assert!(img_bytes.len() > 100);
+
+        // Protected routes reject missing auth, wrong key, ?key=<secret>, and duplicate query smuggling
+        for url in [
+            format!("{base}/nhentai/get?book=577774"),
+            format!("{base}/pururin/get?book=47226"),
+            format!("{base}/nhentai/search?key={secret}"),
+            format!(
+                "{base}/nhentai/search?key=maid&jandapress_auth=wrong&jandapress_auth={secret}"
+            ),
+        ] {
+            let res = client
+                .get(&url)
+                .send()
+                .await
+                .expect("unauthenticated protected request");
+            assert_eq!(res.status(), 401, "expected 401 for {url}");
+            assert!(res.headers().contains_key("www-authenticate"));
+            assert_eq!(
+                res.headers()
+                    .get("referrer-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+        }
+
+        let bad_hdr = client
+            .get(format!("{base}/nhentai/get?book=577774"))
+            .header("Authorization", "Bearer wrong")
+            .send()
+            .await
+            .expect("bad bearer request");
+        assert_eq!(bad_hdr.status(), 401);
+
+        // CORS preflight bypasses auth
+        let opt_res = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/nhentai/get"))
+            .header("Origin", "https://example.com")
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .expect("CORS preflight request");
+        assert_ne!(opt_res.status(), 401);
+
+        // First valid Bearer request returns real 200 payload & preserves full rate-limit bucket (401 floods did not increment it)
+        let bearer_ok = client
+            .get(format!("{base}/pururin/get?book=47226"))
+            .header("Authorization", format!("bearer {secret}"))
+            .send()
+            .await
+            .expect("bearer auth request");
+        assert_eq!(bearer_ok.status(), 200);
+        assert_eq!(
+            bearer_ok
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok()),
+            Some("49")
+        );
+        let pururin_json: serde_json::Value = bearer_ok.json().await.expect("pururin json");
+        assert_eq!(pururin_json["success"], true);
+        assert_eq!(pururin_json["data"]["id"], 47226);
+
+        let x_api_ok = client
+            .get(format!("{base}/3hentai/get?book=608979"))
+            .header("X-API-Key", secret)
+            .send()
+            .await
+            .expect("x-api-key auth request");
+        assert_eq!(x_api_ok.status(), 200);
+        let three_json: serde_json::Value = x_api_ok.json().await.expect("3hentai json");
+        assert_eq!(three_json["success"], true);
+        assert_eq!(three_json["data"]["id"], 608979);
+
+        // Query param auth combined with real search ?key=maid passes & returns real results + Referrer-Policy
+        let query_ok = client
+            .get(format!(
+                "{base}/pururin/search?key=maid&jandapress_auth={secret}"
+            ))
+            .send()
+            .await
+            .expect("query auth search request");
+        assert_eq!(query_ok.status(), 200);
+        assert_eq!(
+            query_ok
+                .headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let search_json: serde_json::Value = query_ok.json().await.expect("pururin search json");
+        assert_eq!(search_json["success"], true);
+        assert!(
+            search_json["data"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+        );
+
+        // GraphQL GET, POST & CORS preflight protection
+        let gql_opt = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/graphql"))
+            .header("Origin", "https://example.com")
+            .header("Access-Control-Request-Method", "POST")
+            .send()
+            .await
+            .expect("CORS preflight graphql");
+        assert_ne!(gql_opt.status(), 401);
+        assert!(
+            gql_opt
+                .headers()
+                .contains_key("access-control-allow-origin")
+        );
+
+        assert_eq!(
+            client
+                .get(format!("{base}/graphql?query={{__typename}}"))
+                .send()
+                .await
+                .expect("unauth graphql GET")
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/graphql"))
+                .json(&serde_json::json!({ "query": "{ __typename }" }))
+                .send()
+                .await
+                .expect("unauth graphql POST")
+                .status(),
+            401
+        );
+        let gql_query_ok = client
+            .get(format!(
+                "{base}/graphql?query={{__typename}}&jandapress_auth={secret}"
+            ))
+            .send()
+            .await
+            .expect("query auth graphql GET");
+        assert_eq!(gql_query_ok.status(), 200);
+        assert_eq!(
+            gql_query_ok
+                .headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/graphql"))
+                .header("Authorization", format!("Bearer {secret}"))
+                .json(&serde_json::json!({ "query": "{ __typename }" }))
+                .send()
+                .await
+                .expect("bearer graphql POST")
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/graphql"))
+                .header("X-API-Key", secret)
+                .json(&serde_json::json!({ "query": "{ __typename }" }))
+                .send()
+                .await
+                .expect("x-api-key graphql POST")
+                .status(),
+            200
+        );
+
+        // 3. OpenAPI spec parity check
+        let spec = doc::doc_handler().await.0;
+        let servers = spec["servers"].as_array().expect("servers array");
+        assert!(servers.iter().any(|s| s["url"] == "{baseUrl}"));
+        let schemes = &spec["components"]["securitySchemes"];
+        assert!(schemes["bearerAuth"].is_object());
+        assert!(schemes["apiKeyHeader"].is_object());
+        assert!(schemes["apiKeyQuery"].is_object());
+        for pub_path in [
+            "/",
+            "/hitomi/image/{book}/{file}",
+            "/g/{id}",
+            "/p/{id}",
+            "/h/{id}",
+            "/a/{id}",
+            "/doc",
+            "/playground",
+        ] {
+            assert_eq!(
+                spec["paths"][pub_path]["get"]["security"],
+                serde_json::json!([]),
+                "{pub_path} should declare empty security"
+            );
+        }
+        assert_eq!(
+            spec["paths"]["/nhentai/get"]["get"]["security"]
+                .as_array()
+                .expect("nhentai get security")
+                .len(),
+            3
+        );
+        assert_eq!(
+            spec["paths"]["/graphql"]["post"]["security"]
+                .as_array()
+                .expect("graphql post security")
+                .len(),
+            3
+        );
+
+        server.abort();
     }
 }

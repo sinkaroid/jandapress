@@ -277,7 +277,7 @@ pub async fn telemetry_middleware(
         .unwrap_or("unknown")
         .to_string();
 
-    tracing::info!(
+    tracing::debug!(
         "Incoming request: {} {} | IP: {} | UA: {}",
         method,
         raw_path,

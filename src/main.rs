@@ -28,7 +28,7 @@ mod utils;
 use crate::config::Config;
 use crate::graphql::JandaSchema;
 use crate::jandapress::JandaPress;
-use crate::middleware::{rate_limiter_middleware, slow_down_middleware};
+use crate::middleware::{auth_middleware, rate_limiter_middleware, slow_down_middleware};
 use crate::routes::{doc, redirect, rest, status};
 use async_graphql::{EmptyMutation, EmptySubscription, Schema};
 use axum::{
@@ -48,11 +48,11 @@ async fn not_found_handler(req: Request<Body>) -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() {
-    // 1. Initialize Logger
-    logger::init();
-
-    // 2. Load Configuration
+    // 1. Load Configuration
     let config = Config::from_env();
+
+    // 2. Initialize Logger (ENABLE_DEBUG_LOG sets jandapress=debug,info unless RUST_LOG overrides)
+    logger::init(config.enable_debug_log);
     info!("Starting Jandapress Version {}", env!("CARGO_PKG_VERSION"));
 
     // 3. Initialize Custom Prometheus Metrics Collector
@@ -77,8 +77,29 @@ async fn main() {
         });
     }
 
-    // 5. Build Router groups
+    // 5. Build application router
+    let app = build_app(janda, config.jandapress_graphql);
 
+    // 10. Start Server
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    info!("jandapress is running on port {}", config.port);
+
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::error!("Failed to bind server listener on {addr}: {err}");
+            return;
+        }
+    };
+    if let Err(err) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
+        tracing::error!("Server exited with error: {err}");
+    }
+}
+
+pub(crate) fn build_app(janda: JandaPress, enable_graphql: bool) -> Router {
     // A. Root status route
     let root_route = Router::<JandaPress>::new()
         .route("/", get(status::root_handler))
@@ -106,7 +127,7 @@ async fn main() {
             slow_down_middleware,
         ));
 
-    // C. REST Scrapers routes (with CORS enabled)
+    // C. REST Scrapers routes (with CORS outside auth, and auth outside rate limiting)
     let scraper_routes = Router::<JandaPress>::new()
         .route("/nhentai/get", get(rest::nhentai_get))
         .route("/nhentai/search", get(rest::nhentai_search))
@@ -130,7 +151,6 @@ async fn main() {
         .route("/hitomi/get", get(rest::hitomi_get))
         .route("/hitomi/search", get(rest::hitomi_search))
         .route("/hitomi/random", get(rest::hitomi_random))
-        .layer(tower_http::cors::CorsLayer::permissive()) // Permissive CORS exactly matching Honos default enabled CORS
         .route_layer(axum::middleware::from_fn_with_state(
             janda.clone(),
             rate_limiter_middleware,
@@ -138,9 +158,14 @@ async fn main() {
         .route_layer(axum::middleware::from_fn_with_state(
             janda.clone(),
             slow_down_middleware,
-        ));
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            janda.clone(),
+            auth_middleware,
+        ))
+        .layer(tower_http::cors::CorsLayer::permissive()); // Permissive CORS wraps auth so OPTIONS preflights and 401 JSON work in browsers
 
-    // D. Hitomi streaming image proxy (excluded from 50 req/15m rate limiter so multi-page galleries load without 429)
+    // D. Hitomi streaming image proxy (excluded from auth and 50 req/15m rate limiter)
     let hitomi_image_route = Router::<JandaPress>::new()
         .route("/hitomi/image/{book}/{file}", get(rest::hitomi_image))
         .layer(tower_http::cors::CorsLayer::permissive());
@@ -156,7 +181,7 @@ async fn main() {
         .route("/playground", get(doc::playground_handler));
 
     // 8. Conditional GraphQL Integration
-    if config.jandapress_graphql {
+    if enable_graphql {
         info!("Integrating GraphQL routes (/graphql) with active schema");
         let schema: JandaSchema = Schema::build(graphql::Query, EmptyMutation, EmptySubscription)
             .data(janda.clone())
@@ -173,32 +198,15 @@ async fn main() {
             "/graphql",
             get(graphql::graphql_get_handler)
                 .post(graphql::graphql_post_handler)
+                .route_layer(axum::middleware::from_fn_with_state(janda, auth_middleware))
+                .layer(tower_http::cors::CorsLayer::permissive())
                 .with_state(gql_state),
         );
     }
 
     // 9. Add global telemetry and fallback 404
-    let app = app
-        .layer(axum::middleware::from_fn(metrics::telemetry_middleware))
-        .fallback(not_found_handler);
-
-    // 10. Start Server
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
-    info!("jandapress is running on port {}", config.port);
-
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(err) => {
-            tracing::error!("Failed to bind server listener on {addr}: {err}");
-            return;
-        }
-    };
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        tracing::error!("Server exited with error: {err}");
-    }
+    app.layer(axum::middleware::from_fn(metrics::telemetry_middleware))
+        .fallback(not_found_handler)
 }
 
 async fn shutdown_signal() {
