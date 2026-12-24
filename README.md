@@ -53,7 +53,7 @@ As a result, they often need to implement their own scraping logic, build multip
 
 Jandapress acts as a unified data gateway and abstraction layer across fragmented doujin platforms. By normalizing disparate upstream sources into a single, cohesive REST and GraphQL interface, developers can bypass custom scraping pipelines and brittle integration maintenance entirely.
 
-The service is designed for zero-friction adoption: anonymous access is permitted, no authentication is required, and CORS is enabled out of the box for seamless client-side and browser integration.
+The service is designed for zero-friction adoption: anonymous access is enabled by default, optional `JANDAPRESS_AUTH` API key protection can be turned on for private instances, and CORS is enabled out of the box for seamless client-side and browser integration.
 
 ## Running tests
 
@@ -78,6 +78,8 @@ Some tests may fail in CI environments because certain doujin websites restrict 
 - Unified interface supporting **get**, **search**, and **random** methods.
 - Pure scraping, only nhentai which uses official API endpoint.
 - Optional upstream proxy (`http`, `https`, `socks5`, `socks5h`) with 60s circuit-breaker direct-HTTP fallback and direct-first Hitomi image streaming.
+- Optional incoming API key auth (`JANDAPRESS_AUTH`) via `Authorization: Bearer`, `X-API-Key`, or `?jandapress_auth=`, leaving `/`, media proxy, metrics, docs, and redirects public.
+- Scoped debug logging (`ENABLE_DEBUG_LOG=false` by default; `true` sets `jandapress=debug,info` without dependency noise).
 
 ## Prerequisites
 
@@ -95,6 +97,11 @@ To handle several requests, You also need [Redis](https://redis.io/) for persist
 Rename `.env.schema` to `.env` and fill the value with your own
 
 ```bash
+# optional: require API key on scraper REST routes and /graphql (default unset/empty = no auth)
+# accepted via `Authorization: Bearer <key>`, `X-API-Key: <key>`, or `?jandapress_auth=<key>` (headers recommended)
+# always public: '/', '/hitomi/image/*', '/metrics', '/doc', '/playground', and '/g|/p|/h|/a/{id}' redirects
+# JANDAPRESS_AUTH = "jandapress"
+
 # Enable or disable the GraphQL endpoint (/graphql). Set to true to enable.
 JANDAPRESS_GRAPHQL = true
 
@@ -113,10 +120,27 @@ NHENTAI_API_KEY = "some_nice_key"
 # optional custom user agent for upstream requests
 USER_AGENT = "yourCustomApp/version Rust/1.96.0"
 
+# optional: public base URL used when building Hitomi proxy image URLs (auto-detected from Host/X-Forwarded-Proto if omitted)
+# PUBLIC_BASE_URL = "https://api.example.com"
+
 # optional upstream HTTP/HTTPS/SOCKS5 proxy (falls back to direct HTTP on failure/407 with 60s cooldown)
 # PROXY_URL = "http://user:pass@proxy.example.com:45050"
 # optional: route Hitomi/CDN media through PROXY_URL first (default: false = direct-first)
 # PROXY_MEDIA = false
+# UPSTREAM_CONNECT_TIMEOUT_SECS = 10
+# UPSTREAM_TIMEOUT_SECS = 15
+
+# optional: trust X-Forwarded-For / X-Real-IP when cf-connecting-ip etc. are absent (default: false)
+ALLOW_UNTRUSTED_PROXY_HEADERS = false
+
+# debug log default is false (sets jandapress=debug,info)
+ENABLE_DEBUG_LOG = false
+
+# optional: tracing log filter override (if set, takes precedence over ENABLE_DEBUG_LOG)
+# RUST_LOG = info
+
+# optional (Linux glibc): periodically call malloc_trim(0) to return unused heap pages to OS (default: false)
+MALLOC_TRIM = false
 ```
 
 ### Docker
@@ -188,6 +212,22 @@ REDIS_URL='redis://default:jandapress@localhost:6379'
 - **Direct-first Hitomi image streaming (`PROXY_MEDIA=false`)**: `/hitomi/image/{book}/{file}` (including `.avif` → `.webp` fallback) and HentaiFox CDN probes connect directly first (`Server -> CDN`) for minimal latency and zero proxy bandwidth waste, falling back to `PROXY_URL` only if direct CDN access fails or returns `403` / `451` / `503`. Set `PROXY_MEDIA=true` to force proxy-first for media.
 - **Loopback isolation & credential masking**: Loopback hosts (`localhost`, `127.0.0.1`, `::1`) bypass `PROXY_URL`, startup logs mask embedded credentials (`http://***:***@proxy.example.com:45050`), and malformed `PROXY_URL` values log a warning and fall back to direct HTTP rather than aborting startup.
 
+### Authentication (Optional)
+
+By default, `JANDAPRESS_AUTH` is unset/empty and all endpoints are public. Set `JANDAPRESS_AUTH` to require an API key on scraper REST routes and `/graphql`:
+
+- **Accepted inputs** (checked in order):
+  - `Authorization: Bearer <key>` (recommended)
+  - `X-API-Key: <key>`
+  - `?jandapress_auth=<key>` (does not collide with `?key=` search param; avoid in production URLs since reverse proxies and browser history may log query strings)
+- **Always public routes**: `/`, `/hitomi/image/{book}/{file}`, `/metrics`, `/doc`, `/playground`, and `/g|/p|/h|/a/{id}` redirects.
+- **Invalid/missing key**: returns `401 Unauthorized` with `{"success":false,"message":"Unauthorized"}`.
+
+```bash
+curl -H "Authorization: Bearer jandapress" "http://localhost:3000/nhentai/get?book=577774"
+curl -H "X-API-Key: jandapress" "http://localhost:3000/pururin/get?book=63373"
+```
+
 ### Manual
 
 ```sh
@@ -221,6 +261,8 @@ https://sinkaroid.github.io/jandapress
 > **March 11, 2026**:
 > We have discontinued providing public APIs and playground services due to ongoing abuse and excessive usage.
 > To continue using Jandapress, please deploy and run your own self-hosted instance.
+
+Both the hosted GitHub Pages playground (Scalar) and self-hosted `/playground` (Swagger UI) include a **Base URL + optional Auth Key** form bar (persisted in `localStorage`) so you can point them directly at your own instance.
 
 ## GraphQL
 
@@ -439,6 +481,7 @@ The missing piece of simply-hentai - https://sinkaroid.github.io/jandapress/#GET
 
     HTTP/1.1 200 OK
     HTTP/1.1 400 Bad Request
+    HTTP/1.1 401 Unauthorized
     HTTP/1.1 500 Fail to get data
 
 ## Frequently asked questions

@@ -5,11 +5,12 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{NoProxy, Proxy, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::middleware::RateLimitState;
 use crate::scraper::hitomi::HitomiCache;
@@ -34,6 +35,7 @@ pub struct JandaPress {
     pub nhentai_api_key: Option<String>,
     pub user_agent: String,
     pub public_base_url: Option<String>,
+    pub auth_key_digest: Option<[u8; 32]>,
     pub rate_limit: RateLimitState,
     pub nhentai_headers: HeaderMap,
     pub hitomi: HitomiCache,
@@ -137,6 +139,16 @@ impl JandaPress {
             masked_key, auth_type, config.user_agent
         );
 
+        let auth_key_digest = config
+            .jandapress_auth
+            .as_deref()
+            .map(|key| Sha256::digest(key.as_bytes()).into());
+        if auth_key_digest.is_some() {
+            info!("Incoming API auth enabled (JANDAPRESS_AUTH)");
+        } else {
+            info!("Incoming API auth disabled (default public access)");
+        }
+
         Self {
             client,
             proxy_client,
@@ -147,6 +159,7 @@ impl JandaPress {
             nhentai_api_key: config.nhentai_api_key.clone(),
             user_agent: config.user_agent.clone(),
             public_base_url: config.public_base_url.clone(),
+            auth_key_digest,
             rate_limit,
             nhentai_headers,
             hitomi: HitomiCache::new(),
@@ -315,14 +328,14 @@ impl JandaPress {
 
         if !is_volatile {
             if let Some(cached) = self.cache.get(url).await {
-                info!("Fetching from cache: {}", url);
+                debug!("Fetching from cache: {}", url);
                 return Ok(cached);
             }
         } else {
-            info!("Random endpoint is volatile, bypassing cache: {}", url);
+            debug!("Random endpoint is volatile, bypassing cache: {}", url);
         }
 
-        info!("Fetching from source: {}", url);
+        debug!("Fetching from source: {}", url);
         let res = self
             .send_with_direct_fallback(|client| {
                 client.get(url).header(USER_AGENT, &self.user_agent)
@@ -346,13 +359,13 @@ impl JandaPress {
 
     pub async fn fetch_json(&self, url: &str) -> Result<Value, AppError> {
         if let Some(cached_bytes) = self.cache.get(url).await {
-            info!("Fetching from cache: {}", url);
+            debug!("Fetching from cache: {}", url);
             if let Ok(json) = serde_json::from_slice::<Value>(&cached_bytes) {
                 return Ok(json);
             }
         }
 
-        info!("Fetching from source: {}", url);
+        debug!("Fetching from source: {}", url);
         let json = self.simulate_nhentai_request(url).await?;
         if let Ok(bytes) = serde_json::to_vec(&json) {
             self.cache.set(url, &bytes).await;

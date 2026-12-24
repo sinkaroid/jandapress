@@ -8,10 +8,12 @@ use url::Url;
 pub struct Config {
     pub port: u16,
     pub jandapress_graphql: bool,
+    pub jandapress_auth: Option<String>,
     pub redis_url: Option<String>,
     pub expire_cache: u64, // In hours
     pub nhentai_api_key: Option<String>,
     pub user_agent: String,
+    pub enable_debug_log: bool,
     pub malloc_trim: bool,
     pub public_base_url: Option<String>,
     pub proxy_url: Option<String>,
@@ -26,6 +28,10 @@ impl fmt::Debug for Config {
             .field("port", &self.port)
             .field("jandapress_graphql", &self.jandapress_graphql)
             .field(
+                "jandapress_auth",
+                &self.jandapress_auth.as_ref().map(|_| "***"),
+            )
+            .field(
                 "redis_url",
                 &self.redis_url.as_deref().map(sanitize_url_credentials),
             )
@@ -35,6 +41,7 @@ impl fmt::Debug for Config {
                 &self.nhentai_api_key.as_ref().map(|_| "***"),
             )
             .field("user_agent", &self.user_agent)
+            .field("enable_debug_log", &self.enable_debug_log)
             .field("malloc_trim", &self.malloc_trim)
             .field("public_base_url", &self.public_base_url)
             .field(
@@ -110,6 +117,13 @@ fn clean_env_val(val: String) -> String {
         return inner.to_string();
     }
     trimmed.to_string()
+}
+
+fn read_non_empty<F: Fn(&str) -> Option<String>>(get: F, key: &str) -> Option<String> {
+    get(key)
+        .map(clean_env_val)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_bool_env(val: &str) -> bool {
@@ -191,10 +205,14 @@ impl Config {
                 Self {
                     port,
                     jandapress_graphql,
+                    jandapress_auth: read_non_empty(|key| env::var(key).ok(), "JANDAPRESS_AUTH"),
                     redis_url,
                     expire_cache,
                     nhentai_api_key,
                     user_agent,
+                    enable_debug_log: read_non_empty(|key| env::var(key).ok(), "ENABLE_DEBUG_LOG")
+                        .map(|v| parse_bool_env(&v))
+                        .unwrap_or(false),
                     malloc_trim,
                     public_base_url,
                     proxy_url: None,
@@ -269,14 +287,9 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let non_empty = |key: &str| -> Option<String> {
-            get(key)
-                .map(clean_env_val)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
-
-        let raw_proxy = non_empty("PROXY_URL").or_else(|| non_empty("JANDAPRESS_PROXY_URL"));
+        let jandapress_auth = read_non_empty(&get, "JANDAPRESS_AUTH");
+        let raw_proxy = read_non_empty(&get, "PROXY_URL")
+            .or_else(|| read_non_empty(&get, "JANDAPRESS_PROXY_URL"));
         let proxy_url = match raw_proxy.as_deref().map(validate_proxy_url).transpose() {
             Ok(val) => val,
             Err(err) if strict => return Err(err),
@@ -286,12 +299,16 @@ impl Config {
             }
         };
 
-        let proxy_media = non_empty("PROXY_MEDIA")
+        let enable_debug_log = read_non_empty(&get, "ENABLE_DEBUG_LOG")
+            .map(|v| parse_bool_env(&v))
+            .unwrap_or(false);
+
+        let proxy_media = read_non_empty(&get, "PROXY_MEDIA")
             .map(|v| parse_bool_env(&v))
             .unwrap_or(false);
 
         let connect_secs = match parse_timeout_secs(
-            non_empty("UPSTREAM_CONNECT_TIMEOUT_SECS"),
+            read_non_empty(&get, "UPSTREAM_CONNECT_TIMEOUT_SECS"),
             "UPSTREAM_CONNECT_TIMEOUT_SECS",
             10,
         ) {
@@ -304,7 +321,7 @@ impl Config {
         };
 
         let timeout_secs = match parse_timeout_secs(
-            non_empty("UPSTREAM_TIMEOUT_SECS"),
+            read_non_empty(&get, "UPSTREAM_TIMEOUT_SECS"),
             "UPSTREAM_TIMEOUT_SECS",
             15,
         ) {
@@ -319,10 +336,12 @@ impl Config {
         Ok(Self {
             port,
             jandapress_graphql,
+            jandapress_auth,
             redis_url,
             expire_cache,
             nhentai_api_key,
             user_agent,
+            enable_debug_log,
             malloc_trim,
             public_base_url,
             proxy_url,
