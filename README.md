@@ -49,7 +49,7 @@ As a result, they often need to implement their own scraping logic, build multip
 
 ## The solution
 
-<a href="https://github.com/sinkaroid/jandapress/wiki/Routing"><img src="resources/project/images/jandapressflow_1.webp" width="800"></a>
+<a href="https://sinkaroid.github.io/jandapress"><img src="resources/project/images/jandapressflow_1.webp" width="800"></a>
 
 Jandapress acts as a unified data gateway and abstraction layer across fragmented doujin platforms. By normalizing disparate upstream sources into a single, cohesive REST and GraphQL interface, developers can bypass custom scraping pipelines and brittle integration maintenance entirely.
 
@@ -81,11 +81,11 @@ flowchart LR
   Proxy --> Hybrid
 ```
 
-| Layer | What it owns |
-| --- | --- |
+| Layer        | What it owns                                                                                                                               |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `JandaPress` | REST routes, optional `/graphql`, `/hitomi/image/*`, `/ehentai/image/*`, `/exhentai/image/*`, redirects, `/metrics`, `/doc`, `/playground` |
-| `Cache` | Persistent Redis (`REDIS_URL`) or byte-bounded Moka in-memory fallback (`16 MiB`), skipping `/random` |
-| `Proxy` | Optional `PROXY_URL` with 60s circuit-breaker direct fallback; direct-first `PROXY_MEDIA=false` for image CDNs |
+| `Cache`      | Persistent Redis (`REDIS_URL`) or byte-bounded Moka in-memory fallback (`16 MiB`), skipping `/random`                                      |
+| `Proxy`      | Optional `PROXY_URL` with 60s circuit-breaker direct fallback; direct-first `PROXY_MEDIA=false` for image CDNs                             |
 
 - Default access is public (`JANDAPRESS_AUTH` unset); setting it protects scraper REST routes and `/graphql` while keeping `/`, media proxies, `/metrics`, `/doc`, `/playground`, and redirects public.
 - `401 Unauthorized` returns before cache, rate limiter, and upstream scrapers are touched.
