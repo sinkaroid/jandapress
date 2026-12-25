@@ -35,9 +35,9 @@ This document defines the engineering standards, architecture, and verification 
 
 4. **Adaptive Upstream Proxy, SSRF & Media Routing**:
    - `PROXY_URL` (optional) accepts `http://`, `https://`, `socks5://`, or `socks5h://` and routes upstream requests via `JandaPress` with a 60s transport/407 cooldown and direct fallback.
-   - `PROXY_MEDIA` defaults to `false`: high-bandwidth image CDNs (Hitomi `/hitomi/image/{book}/{file}` and HentaiFox CDN) use direct HTTP first and fall back to proxy only on transport error or `403`/`451`/`503` without tripping the global proxy cooldown.
-   - Always sanitize `REDIS_URL` and `PROXY_URL` credentials with `crate::config::sanitize_url_credentials` before logging.
-   - Maintain Hitomi SSRF allowlist checks on CDN image hosts (`is_allowed_hitomi_cdn_host`) and route-level ID/path validation across REST and GraphQL handlers.
+   - `PROXY_MEDIA` defaults to `false`: high-bandwidth image CDNs (Hitomi `/hitomi/image/{book}/{file}`, E-Hentai/ExHentai `/ehentai/image/{gid}/{key}/{page}` & `/exhentai/image/{gid}/{key}/{page}`, and HentaiFox CDN) use direct HTTP first and fall back to proxy only on transport error or `403`/`451`/`503` without tripping the global proxy cooldown.
+   - Always sanitize `REDIS_URL` and `PROXY_URL` credentials with `crate::config::sanitize_url_credentials` before logging, and keep `EXHENTAI_COOKIE` redacted in `Config::fmt::Debug` and scoped strictly to `e-hentai.org`/`exhentai.org` (never forwarded to third-party image hosts).
+   - Maintain SSRF allowlist checks on CDN image hosts (`is_allowed_hitomi_cdn_host` for Hitomi and `is_allowed_ehentai_image_url` for E-Hentai/ExHentai) and route-level ID/path validation across REST and GraphQL handlers.
 
 5. **Adding a New Scraper Backend**:
    - Parse static CSS selectors with `static_selector` + `select_first` / `select_all` (`LazyLock<Option<Selector>>`) and register a `selectors_valid()` check in `test_all_scraper_selectors_valid()` (`src/tests.rs`).
