@@ -55,6 +55,42 @@ Jandapress acts as a unified data gateway and abstraction layer across fragmente
 
 The service is designed for zero-friction adoption: anonymous access is enabled by default, optional `JANDAPRESS_AUTH` API key protection can be turned on for private instances, and CORS is enabled out of the box for seamless client-side and browser integration.
 
+### The big picture
+
+One Rust binary (Axum + Tokio) runs everything. REST, GraphQL, media proxies, caching, and optional auth all live in a single process:
+
+```mermaid
+flowchart LR
+  Client["Client / Browser / Bot"]
+  JP["JandaPress<br/>Axum + Tokio"]
+  Auth["Optional Auth<br/>JANDAPRESS_AUTH"]
+  Cache["Cache<br/>Redis / Moka"]
+  Proxy["Optional Proxy<br/>PROXY_URL"]
+
+  API["API<br/>nhentai"]
+  Scrapers["Scrapers<br/>pururin · hentaifox · asmhentai<br/>simply-hentai · hentai2read · 3hentai"]
+  Hybrid["Hybrid + Media Proxy<br/>hitomi · e-hentai · exhentai"]
+
+  Client -- "REST / GraphQL" --> Auth
+  Client -- "Media proxy" --> JP
+  Auth --> JP
+  JP <--> Cache
+  JP -. "direct fallback" .-> Proxy
+  Proxy --> API
+  Proxy --> Scrapers
+  Proxy --> Hybrid
+```
+
+| Layer | What it owns |
+| --- | --- |
+| `JandaPress` | REST routes, optional `/graphql`, `/hitomi/image/*`, `/ehentai/image/*`, `/exhentai/image/*`, redirects, `/metrics`, `/doc`, `/playground` |
+| `Cache` | Persistent Redis (`REDIS_URL`) or byte-bounded Moka in-memory fallback (`16 MiB`), skipping `/random` |
+| `Proxy` | Optional `PROXY_URL` with 60s circuit-breaker direct fallback; direct-first `PROXY_MEDIA=false` for image CDNs |
+
+- Default access is public (`JANDAPRESS_AUTH` unset); setting it protects scraper REST routes and `/graphql` while keeping `/`, media proxies, `/metrics`, `/doc`, `/playground`, and redirects public.
+- `401 Unauthorized` returns before cache, rate limiter, and upstream scrapers are touched.
+- `EXHENTAI_COOKIE` is optional, redacted in debug logs, and scoped strictly to `exhentai.org` (never forwarded to image hosts).
+
 ## Running tests
 
 Some tests may fail in CI environments because certain doujin websites restrict or block automated requests originating from CI infrastructure and shared IP ranges.
