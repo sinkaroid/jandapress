@@ -63,6 +63,7 @@ Some tests may fail in CI environments because certain doujin websites restrict 
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- | ------ | ------ |
 | `nhentai`       | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `hitomi`        | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
+| `e-hentai`      | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `pururin`       | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `hentaifox`     | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ✅     |
 | `hentai2read`   | [![Test Scraper](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml/badge.svg)](https://github.com/sinkaroid/jandapress/actions/workflows/test-scraper.yml) | ✅  | ✅     | ❌     |
@@ -116,6 +117,12 @@ EXPIRE_CACHE = 1
 
 # optional: API key for nhentai official API
 NHENTAI_API_KEY = "some_nice_key"
+
+# optional: ExHentai cookie header (only needed for /exhentai/*; redacted in logs, never sent to image CDNs)
+# EXHENTAI_COOKIE = "ipb_member_id=...; ipb_pass_hash=...; igneous=..."
+
+# max viewer pages fetched per ?all=true call on /ehentai/get and /exhentai/get (default: 10, 20 links per page)
+EXHENTAI_MAX_AUTO_VIEWER_PAGES = 10
 
 # optional custom user agent for upstream requests
 USER_AGENT = "yourCustomApp/version Rust/1.96.0"
@@ -220,7 +227,7 @@ By default, `JANDAPRESS_AUTH` is unset/empty and all endpoints are public. Set `
   - `Authorization: Bearer <key>` (recommended)
   - `X-API-Key: <key>`
   - `?jandapress_auth=<key>` (does not collide with `?key=` search param; avoid in production URLs since reverse proxies and browser history may log query strings)
-- **Always public routes**: `/`, `/hitomi/image/{book}/{file}`, `/metrics`, `/doc`, `/playground`, and `/g|/p|/h|/a/{id}` redirects.
+- **Always public routes**: `/`, `/hitomi/image/{book}/{file}`, `/ehentai/image/{gid}/{key}/{page}`, `/exhentai/image/{gid}/{key}/{page}`, `/metrics`, `/doc`, `/playground`, and `/g|/p|/h|/a/{id}` redirects.
 - **Invalid/missing key**: returns `401 Unauthorized` with `{"success":false,"message":"Unauthorized"}`.
 
 ```bash
@@ -337,6 +344,24 @@ query {
 }
 ```
 
+**Query e-hentai Search**:
+
+```graphql
+query {
+  ehentai {
+    search(key: "elf", category: "doujinshi", minRating: 4) {
+      success
+      nextCursor
+      data {
+        book
+        title
+        numPages
+      }
+    }
+  }
+}
+```
+
 ## REST
 
 - These `parameter?`: means is optional
@@ -389,6 +414,36 @@ Hitomi gallery URLs often contain category paths (`/doujinshi/`, `/cg/`, `/manga
 
 - `https://hitomi.la/doujinshi/fate-rewrite-...-%ED%95%9C%EA%B5%AD%EC%96%B4-3831620.html`
 - `https://hitomi.la/cg/ishtar-night-raid-%E6%97%A5%E6%9C%AC%E8%AA%9E-4348921.html`
+
+### E-Hentai
+
+The missing piece of e-hentai - https://sinkaroid.github.io/jandapress/#GET/ehentai
+
+- `/ehentai` (`e-hentai.org`, public) / `/exhentai` (`exhentai.org`, requires `EXHENTAI_COOKIE`): e-hentai api
+  - **get**, takes parameters : `book` (`{gid}/{token}` or URL), `?p`, `?all`
+  - **search**, takes parameters : `key`, `?next`, `?category`, `?min_rating`
+  - **popular**
+  - **random**
+  - **image**, streaming proxy (`/ehentai/image/{gid}/{key}/{page}` & `/exhentai/image/{gid}/{key}/{page}`): on-demand H@H proxy with `?nl=` failover (excluded from auth and 50 req/15m rate limiter)
+  - <u>category parameters on search</u> (comma-separated)
+    - "doujinshi", "manga", "artist-cg", "game-cg", "western", "non-h", "image-set", "cosplay", "asian-porn", "misc"
+  - <u>min_rating parameters on search</u>
+    - `2`, `3`, `4`, `5` (minimum rating filter, not sorting — results stay newest-first; use `/ehentai/popular` or `/exhentai/popular` for trending)
+  - <u>note on next</u>
+    - numeric cursor ID from previous `next_cursor` (E-Hentai does not use `?page=N`)
+  - Example
+    - http://localhost:3000/ehentai/get?book=4428097/08ede7dde7
+    - http://localhost:3000/ehentai/get?book=4428103/38053991c6&all=true
+    - http://localhost:3000/ehentai/search?key=elf
+    - http://localhost:3000/ehentai/search?key=elf&category=doujinshi&min_rating=4
+    - http://localhost:3000/ehentai/search?key=language:english+elf&category=doujinshi,manga
+    - http://localhost:3000/ehentai/search?key=futanari&next=4427410
+    - http://localhost:3000/ehentai/popular
+    - http://localhost:3000/ehentai/random
+    - http://localhost:3000/ehentai/image/4428097/1b90f18987/1
+    - http://localhost:3000/exhentai/popular
+    - http://localhost:3000/exhentai/random
+    - http://localhost:3000/exhentai/get?book=4428097/08ede7dde7
 
 ### Pururin
 
