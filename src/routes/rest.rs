@@ -1,7 +1,8 @@
 use crate::error::AppError;
 use crate::jandapress::JandaPress;
 use crate::scraper::{
-    asmhentai, hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
+    asmhentai, ehentai, hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai,
+    threehentai,
 };
 use crate::utils::is_numeric;
 use axum::{
@@ -482,6 +483,187 @@ pub async fn hitomi_random(
     let base_url = janda.resolve_public_base_url(&headers);
     let data = hitomi::scrape_random(&janda, &base_url).await?;
     Ok(Json(data))
+}
+
+#[derive(Deserialize)]
+pub struct EhentaiBookQuery {
+    pub book: Option<String>,
+    pub p: Option<String>,
+    pub all: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct EhentaiSearchQuery {
+    pub key: Option<String>,
+    pub next: Option<String>,
+    pub category: Option<String>,
+    pub min_rating: Option<String>,
+}
+
+fn parse_bool_query(raw: Option<&str>) -> bool {
+    raw.map(crate::config::parse_bool_env).unwrap_or(false)
+}
+
+async fn handle_ehentai_get(
+    janda: JandaPress,
+    headers: HeaderMap,
+    query: EhentaiBookQuery,
+    force_ex: bool,
+) -> Result<Json<Value>, AppError> {
+    let book =
+        query
+            .book
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::ValidationError {
+                message: "Parameter book is required".to_string(),
+            })?;
+
+    if ehentai::parse_gallery_ref(&book).is_none() {
+        return Err(AppError::ValidationError {
+            message: "Parameter book must be {gid}/{token} (e.g. 4428097/08ede7dde7) or a valid e-hentai.org/g/{gid}/{token}/ URL".to_string(),
+        });
+    }
+
+    let viewer_page = match query.p.as_deref() {
+        None => 0,
+        Some(s) if s.trim().is_empty() => 0,
+        Some(s) => s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| AppError::ValidationError {
+                message: "Parameter p must be a non-negative integer".to_string(),
+            })?,
+    };
+
+    let fetch_all = parse_bool_query(query.all.as_deref());
+    let base_url = janda.resolve_public_base_url(&headers);
+
+    let data =
+        ehentai::scrape_get(&janda, &book, viewer_page, fetch_all, force_ex, &base_url).await?;
+    Ok(Json(data))
+}
+
+async fn handle_ehentai_search(
+    janda: JandaPress,
+    query: EhentaiSearchQuery,
+    force_ex: bool,
+) -> Result<Json<Value>, AppError> {
+    let key =
+        query
+            .key
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::ValidationError {
+                message: "Parameter key is required".to_string(),
+            })?;
+
+    let next = match query.next.as_deref() {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => {
+            let trimmed = s.trim();
+            if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Err(AppError::ValidationError {
+                    message: "Parameter next must be a numeric cursor ID".to_string(),
+                });
+            }
+            Some(trimmed)
+        }
+    };
+
+    let category_mask = match query.category.as_deref() {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(ehentai::parse_category_mask(s)?),
+    };
+
+    let min_rating = match query.min_rating.as_deref() {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => match s.trim().parse::<u8>() {
+            Ok(v) if (2..=5).contains(&v) => Some(v),
+            _ => {
+                return Err(AppError::ValidationError {
+                    message: "Parameter min_rating must be an integer between 2 and 5".to_string(),
+                });
+            }
+        },
+    };
+
+    let data =
+        ehentai::scrape_search(&janda, &key, next, category_mask, min_rating, force_ex).await?;
+    Ok(Json(data))
+}
+
+pub async fn ehentai_get(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+    Query(query): Query<EhentaiBookQuery>,
+) -> Result<Json<Value>, AppError> {
+    handle_ehentai_get(janda, headers, query, false).await
+}
+
+pub async fn exhentai_get(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+    Query(query): Query<EhentaiBookQuery>,
+) -> Result<Json<Value>, AppError> {
+    handle_ehentai_get(janda, headers, query, true).await
+}
+
+pub async fn ehentai_search(
+    State(janda): State<JandaPress>,
+    Query(query): Query<EhentaiSearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    handle_ehentai_search(janda, query, false).await
+}
+
+pub async fn exhentai_search(
+    State(janda): State<JandaPress>,
+    Query(query): Query<EhentaiSearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    handle_ehentai_search(janda, query, true).await
+}
+
+pub async fn ehentai_popular(State(janda): State<JandaPress>) -> Result<Json<Value>, AppError> {
+    let data = ehentai::scrape_popular(&janda, false).await?;
+    Ok(Json(data))
+}
+
+pub async fn exhentai_popular(State(janda): State<JandaPress>) -> Result<Json<Value>, AppError> {
+    let data = ehentai::scrape_popular(&janda, true).await?;
+    Ok(Json(data))
+}
+
+pub async fn ehentai_random(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let base_url = janda.resolve_public_base_url(&headers);
+    let data = ehentai::scrape_random(&janda, false, &base_url).await?;
+    Ok(Json(data))
+}
+
+pub async fn exhentai_random(
+    State(janda): State<JandaPress>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let base_url = janda.resolve_public_base_url(&headers);
+    let data = ehentai::scrape_random(&janda, true, &base_url).await?;
+    Ok(Json(data))
+}
+
+pub async fn ehentai_image(
+    State(janda): State<JandaPress>,
+    Path((gid, key, page)): Path<(String, String, String)>,
+) -> Result<Response, AppError> {
+    ehentai::proxy_image(&janda, &gid, &key, &page, false).await
+}
+
+pub async fn exhentai_image(
+    State(janda): State<JandaPress>,
+    Path((gid, key, page)): Path<(String, String, String)>,
+) -> Result<Response, AppError> {
+    ehentai::proxy_image(&janda, &gid, &key, &page, true).await
 }
 
 pub async fn hitomi_image(

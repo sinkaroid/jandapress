@@ -4,8 +4,8 @@ mod tests {
     use crate::config::Config;
     use crate::jandapress::JandaPress;
     use crate::scraper::{
-        ASMHENTAI_URL, HENTAIFOX_URL, PURURIN_URL, THREEHENTAI_URL, asmhentai, hentai2read,
-        hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
+        ASMHENTAI_URL, HENTAIFOX_URL, PURURIN_URL, THREEHENTAI_URL, asmhentai, ehentai,
+        hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
     };
 
     fn get_test_janda() -> JandaPress {
@@ -991,6 +991,7 @@ mod tests {
     #[test]
     fn test_all_scraper_selectors_valid() {
         assert!(asmhentai::selectors_valid());
+        assert!(ehentai::selectors_valid());
         assert!(hentai2read::selectors_valid());
         assert!(hentaifox::selectors_valid());
         assert!(pururin::selectors_valid());
@@ -1369,7 +1370,312 @@ mod tests {
                 .len(),
             3
         );
+        assert_eq!(
+            spec["paths"]["/ehentai/get"]["get"]["security"]
+                .as_array()
+                .expect("ehentai get security")
+                .len(),
+            3
+        );
+        assert_eq!(
+            spec["paths"]["/ehentai/popular"]["get"]["security"]
+                .as_array()
+                .expect("ehentai popular security")
+                .len(),
+            3
+        );
+        assert_eq!(
+            spec["paths"]["/ehentai/image/{gid}/{key}/{page}"]["get"]["security"],
+            serde_json::json!([]),
+            "ehentai image proxy should declare empty security"
+        );
+        assert_eq!(
+            spec["paths"]["/exhentai/popular"]["get"]["security"]
+                .as_array()
+                .expect("exhentai popular security")
+                .len(),
+            3
+        );
+        assert_eq!(
+            spec["paths"]["/exhentai/image/{gid}/{key}/{page}"]["get"]["security"],
+            serde_json::json!([]),
+            "exhentai image proxy should declare empty security"
+        );
 
         server.abort();
+    }
+
+    #[test]
+    fn test_ehentai_parse_ref_and_real_upstream_fixtures() {
+        assert_eq!(
+            ehentai::extract_nl_token(
+                r##"<a id="loadfail" href="#" onclick="return nl('53052-499479')">Click here</a>"##
+            ),
+            Some("53052-499479".to_string())
+        );
+        assert_eq!(
+            ehentai::extract_nl_token(r#"onclick="return nl('invalid&evil=1')""#),
+            None
+        );
+
+        assert_eq!(
+            ehentai::parse_gallery_ref("4428097/08ede7dde7"),
+            Some((4428097, "08ede7dde7".to_string()))
+        );
+        assert_eq!(
+            ehentai::parse_gallery_ref("https://e-hentai.org/g/4428097/08EDE7DDE7/"),
+            Some((4428097, "08ede7dde7".to_string()))
+        );
+        assert_eq!(
+            ehentai::parse_gallery_ref("https://exhentai.org/g/4428097/08ede7dde7/"),
+            Some((4428097, "08ede7dde7".to_string()))
+        );
+        assert_eq!(ehentai::parse_gallery_ref("4428103"), None);
+        assert_eq!(ehentai::parse_gallery_ref("4428103/short"), None);
+
+        // Category bitmask mapping (exclusion bitmask)
+        assert_eq!(ehentai::parse_category_mask("doujinshi").unwrap(), 1021);
+        assert_eq!(
+            ehentai::parse_category_mask("doujinshi,manga").unwrap(),
+            1017
+        );
+        assert!(ehentai::parse_category_mask("unknown-cat").is_err());
+
+        // Language modifier filtering (must not return "text cleaned" / "speechless")
+        let mod_tags = vec![
+            "language:text cleaned".to_string(),
+            "language:speechless".to_string(),
+            "language:english".to_string(),
+            "artist:momomimi".to_string(),
+        ];
+        let parsed_tags = ehentai::parse_gdata_tags(&mod_tags);
+        assert_eq!(parsed_tags.language, "english");
+        assert_eq!(parsed_tags.artist, vec!["momomimi"]);
+
+        let only_mod_tags = vec!["language:text cleaned".to_string()];
+        assert_eq!(
+            ehentai::parse_gdata_tags(&only_mod_tags).language,
+            "japanese"
+        );
+
+        // SSRF allowlist checks
+        assert!(ehentai::is_allowed_ehentai_image_url(
+            "https://mrvxzmk.wbbbeltryffp.hath.network:1024/h/abc/file.webp"
+        ));
+        assert!(ehentai::is_allowed_ehentai_image_url(
+            "https://ehgt.org/w/02/901/29814-hgauxdg4.webp"
+        ));
+        assert!(!ehentai::is_allowed_ehentai_image_url(
+            "http://127.0.0.1/secret"
+        ));
+        assert!(!ehentai::is_allowed_ehentai_image_url(
+            "http://localhost:3000/metrics"
+        ));
+        assert!(!ehentai::is_allowed_ehentai_image_url(
+            "https://hath.network.evil.com/x.webp"
+        ));
+        assert!(!ehentai::is_allowed_ehentai_image_url(
+            "https://user:pass@ehgt.org/x.webp"
+        ));
+        assert!(!ehentai::is_allowed_ehentai_image_url("file:///etc/passwd"));
+
+        // EXHENTAI_COOKIE redaction in Config::Debug
+        let cfg = Config::from_env_vars_checked(|k| match k {
+            "EXHENTAI_COOKIE" => {
+                Some("ipb_member_id=12345; ipb_pass_hash=secret_hash_val".to_string())
+            }
+            _ => None,
+        })
+        .expect("config with exhentai cookie");
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("exhentai_cookie: Some(\"***\")"));
+        assert!(!dbg.contains("secret_hash_val"));
+        assert_eq!(cfg.exhentai_max_auto_viewer_pages, 10);
+
+        let cfg_pages = Config::from_env_vars_checked(|k| match k {
+            "EXHENTAI_MAX_AUTO_VIEWER_PAGES" => Some("3".to_string()),
+            _ => None,
+        })
+        .expect("valid EXHENTAI_MAX_AUTO_VIEWER_PAGES");
+        assert_eq!(cfg_pages.exhentai_max_auto_viewer_pages, 3);
+        assert!(
+            Config::from_env_vars_checked(|k| match k {
+                "EXHENTAI_MAX_AUTO_VIEWER_PAGES" => Some("0".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::from_env_vars_checked(|k| match k {
+                "EXHENTAI_MAX_AUTO_VIEWER_PAGES" => Some("abc".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert_eq!(
+            ehentai::build_image_proxy_url(
+                "https://api.example.com",
+                true,
+                4428097,
+                "1b90f18987",
+                1
+            ),
+            "https://api.example.com/exhentai/image/4428097/1b90f18987/1"
+        );
+
+        let cfg_pages = Config::from_env_vars_checked(|k| match k {
+            "EXHENTAI_MAX_AUTO_VIEWER_PAGES" => Some("3".to_string()),
+            _ => None,
+        })
+        .expect("valid EXHENTAI_MAX_AUTO_VIEWER_PAGES");
+        assert_eq!(cfg_pages.exhentai_max_auto_viewer_pages, 3);
+        assert!(
+            Config::from_env_vars_checked(|k| match k {
+                "EXHENTAI_MAX_AUTO_VIEWER_PAGES" => Some("0".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::from_env_vars_checked(|k| match k {
+                "EXHENTAI_MAX_AUTO_VIEWER_PAGES" => Some("abc".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert_eq!(
+            ehentai::build_image_proxy_url(
+                "https://api.example.com",
+                true,
+                4428097,
+                "1b90f18987",
+                1
+            ),
+            "https://api.example.com/exhentai/image/4428097/1b90f18987/1"
+        );
+
+        // Real trimmed search row captured from https://e-hentai.org/?f_search=futanari
+        let search_html = r#"<table class="itg gltc"><tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr><tr><td class="gl1c glcat"><div class="cn ct2">Doujinshi</div></td><td class="gl2c"><div class="glthumb" id="it4428097"><div><img src="https://ehgt.org/w/02/901/29814-hgauxdg4.webp" /></div></div><div><div id="posted_4428097">2026-12-24 12:11</div></div></td><td class="gl3c glname"><a href="https://e-hentai.org/g/4428097/08ede7dde7/"><div class="glink">[桃耳 / もも みみ] 入れ替わりの呪い、イリアナ編  VOL.2 【 完成版 】</div><div><div class="gt" title="language:text cleaned">text cleaned</div><div class="gt" title="artist:momomimi">momomimi</div><div class="gt" title="female:futanari">f:futanari</div></div></a></td><td class="gl4c glhide"><div><a href="https://e-hentai.org/uploader/ninetydollardoujin">ninetydollardoujin</a></div><div>13 pages</div></td></tr></table><a id="dnext" href="https://e-hentai.org/?f_search=futanari&amp;next=4427410">Next</a>"#;
+        let doc = scraper::Html::parse_document(search_html);
+        let (items, next_cursor) = ehentai::parse_search_document(&doc);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 4428097);
+        assert_eq!(items[0].token, "08ede7dde7");
+        assert_eq!(items[0].book, "4428097/08ede7dde7");
+        assert_eq!(items[0].category, "Doujinshi");
+        assert_eq!(items[0].uploader, "ninetydollardoujin");
+        assert_eq!(items[0].num_pages, 13);
+        assert_eq!(items[0].posted, "2026-12-24 12:11");
+        assert!(items[0].tags.contains(&"female:futanari".to_string()));
+        assert_eq!(next_cursor.as_deref(), Some("4427410"));
+
+        // Real gdata JSON captured from https://api.e-hentai.org/api.php
+        let gdata_ok = r#"{"gmetadata":[{"gid":4428097,"token":"08ede7dde7","title":"[桃耳 / もも みみ] 入れ替わりの呪い、イリアナ編  VOL.2 【 完成版 】","title_jpn":"[桃耳 / もも みみ] 入れ替わりの呪い、イリアナ編  VOL.2 【 完成版 】","category":"Doujinshi","thumb":"https://ehgt.org/w/02/901/29814-hgauxdg4.webp","uploader":"ninetydollardoujin","posted":"1798114307","filecount":"13","filesize":71488931,"expunged":false,"rating":"2.50","torrentcount":"0","torrents":[],"tags":["language:text cleaned","artist:momomimi","male:goblin","female:futanari"]}]}"#;
+        let parsed_ok: ehentai::GdataResponse = serde_json::from_str(gdata_ok).unwrap();
+        assert_eq!(parsed_ok.gmetadata.len(), 1);
+        assert_eq!(parsed_ok.gmetadata[0].filecount.as_deref(), Some("13"));
+        assert_eq!(parsed_ok.gmetadata[0].error, None);
+
+        // Real bad-token response captured from https://api.e-hentai.org/api.php
+        let gdata_err =
+            r#"{"gmetadata":[{"gid":4428103,"error":"Key missing, or incorrect key provided."}]}"#;
+        let parsed_err: ehentai::GdataResponse = serde_json::from_str(gdata_err).unwrap();
+        assert_eq!(
+            parsed_err.gmetadata[0].error.as_deref(),
+            Some("Key missing, or incorrect key provided.")
+        );
+
+        // Real viewer link captured from https://e-hentai.org/g/4428097/08ede7dde7/
+        let gallery_html = r#"<a href="https://e-hentai.org/s/1b90f18987/4428097-1"><div>Page 1</div></a><a href="https://e-hentai.org/s/259ada25fd/4428103-1"><div>Other gallery</div></a>"#;
+        let gdoc = scraper::Html::parse_document(gallery_html);
+        let pages = ehentai::parse_gallery_pages(&gdoc, 4428097, "https://api.example.com");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].page, 1);
+        assert_eq!(pages[0].key, "1b90f18987");
+        assert_eq!(
+            pages[0].image_url,
+            "https://api.example.com/ehentai/image/4428097/1b90f18987/1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ehentai_live_get_search_random() {
+        let janda = get_test_janda();
+        // /exhentai without EXHENTAI_COOKIE must fail cleanly with ValidationError
+        let ex_err = ehentai::scrape_popular(&janda, true).await;
+        if janda.exhentai_cookie.is_none() {
+            assert!(matches!(
+                ex_err,
+                Err(crate::error::AppError::ValidationError { .. })
+            ));
+        }
+
+        match ehentai::scrape_search(&janda, "elf", None, Some(1021), Some(4), false).await {
+            Ok(val) => {
+                assert_eq!(val["success"], true);
+                let items = val["data"].as_array().unwrap();
+                assert!(!items.is_empty());
+                let first_book = items[0]["book"].as_str().unwrap();
+                let next_cursor = val["next_cursor"].as_str();
+                if let Some(cursor) = next_cursor {
+                    let page2 = ehentai::scrape_search(
+                        &janda,
+                        "elf",
+                        Some(cursor),
+                        Some(1021),
+                        Some(4),
+                        false,
+                    )
+                    .await;
+                    assert!(page2.is_ok(), "cursor search failed: {:?}", page2.err());
+                }
+                let got = ehentai::scrape_get(&janda, first_book, 0, false, false, "").await;
+                assert!(got.is_ok(), "ehentai get failed: {:?}", got.err());
+                let got_val = got.unwrap();
+                assert_eq!(got_val["success"], true);
+                assert!(!got_val["data"]["pages"].as_array().unwrap().is_empty());
+                assert!(
+                    got_val["data"]["pages"][0]["image_url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("/ehentai/image/")
+                );
+            }
+            Err(e) => {
+                println!("E-Hentai live search skipped/blocked: {:?}", e);
+            }
+        }
+
+        if let Ok(pop_val) = ehentai::scrape_popular(&janda, false).await {
+            assert_eq!(pop_val["success"], true);
+            assert!(!pop_val["data"].as_array().unwrap().is_empty());
+        }
+
+        if let Ok(rand_val) = ehentai::scrape_random(&janda, false, "").await {
+            assert_eq!(rand_val["success"], true);
+            assert!(rand_val["data"]["id"].as_u64().unwrap() > 0);
+        }
+
+        // Verify Cookie: nw=1 pagination fix on real multi-page gallery (>20 pages)
+        if let Ok(p1_val) =
+            ehentai::scrape_get(&janda, "4428103/38053991c6", 1, false, false, "").await
+        {
+            assert_eq!(p1_val["data"]["pages"][0]["page"], 21);
+            assert!(p1_val["data"]["total_viewer_pages"].as_u64().unwrap() > 1);
+            assert_eq!(p1_val["data"]["has_more"], true);
+        }
+
+        // Verify on-demand single-page H@H image proxy streams real image bytes
+        if let Ok(img_resp) =
+            ehentai::proxy_image(&janda, "4428097", "1b90f18987", "1", false).await
+        {
+            assert_eq!(img_resp.status(), axum::http::StatusCode::OK);
+            let ct = img_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.starts_with("image/"), "unexpected content-type: {ct}");
+        }
     }
 }

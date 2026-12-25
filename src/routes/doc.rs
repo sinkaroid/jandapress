@@ -387,6 +387,150 @@ static OPENAPI_SPEC: LazyLock<Value> = LazyLock::new(|| {
             "responses": { "200": { "description": "Success" } }
           }
         },
+        "/ehentai/get": {
+          "get": {
+            "summary": "Get e-hentai gallery metadata and viewer page links",
+            "operationId": "ehentaiGet",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "parameters": [
+              { "name": "book", "in": "query", "required": true, "schema": { "type": "string" }, "description": "{gid}/{token} (e.g. 4428097/08ede7dde7) or full gallery URL" },
+              { "name": "p", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 }, "description": "Viewer page index (0-based, 20 links per page)" },
+              { "name": "all", "in": "query", "required": false, "schema": { "type": "boolean" }, "description": "Fetch multiple viewer pages (capped by EXHENTAI_MAX_AUTO_VIEWER_PAGES, default 10)" }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/ehentai/search": {
+          "get": {
+            "summary": "Search e-hentai galleries (cursor-based pagination)",
+            "operationId": "ehentaiSearch",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "parameters": [
+              { "name": "key", "in": "query", "required": true, "schema": { "type": "string" } },
+              { "name": "next", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Cursor ID from previous response next_cursor" },
+              { "name": "category", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Comma-separated categories (doujinshi, manga, artist-cg, game-cg, western, non-h, image-set, cosplay, asian-porn, misc)" },
+              { "name": "min_rating", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 2, "maximum": 5 }, "description": "Minimum rating filter (f_srdd)" }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/ehentai/popular": {
+          "get": {
+            "summary": "Get popular e-hentai galleries",
+            "operationId": "ehentaiPopular",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/ehentai/random": {
+          "get": {
+            "summary": "Get random e-hentai gallery from popular feed",
+            "operationId": "ehentaiRandom",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/ehentai/image/{gid}/{key}/{page}": {
+          "get": {
+            "summary": "Stream proxied e-hentai page image on demand",
+            "operationId": "ehentaiImageProxy",
+            "security": [],
+            "parameters": [
+              { "name": "gid", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "key", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "page", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "responses": { "200": { "description": "Image stream" } }
+          }
+        },
+        "/exhentai/get": {
+          "get": {
+            "summary": "Get exhentai gallery metadata and viewer page links (requires EXHENTAI_COOKIE)",
+            "operationId": "exhentaiGet",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "parameters": [
+              { "name": "book", "in": "query", "required": true, "schema": { "type": "string" }, "description": "{gid}/{token} or full exhentai.org/g/{gid}/{token}/ URL" },
+              { "name": "p", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 }, "description": "Viewer page index (0-based, 20 links per page)" },
+              { "name": "all", "in": "query", "required": false, "schema": { "type": "boolean" }, "description": "Fetch multiple viewer pages (capped by EXHENTAI_MAX_AUTO_VIEWER_PAGES, default 10)" }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/exhentai/search": {
+          "get": {
+            "summary": "Search exhentai galleries (requires EXHENTAI_COOKIE)",
+            "operationId": "exhentaiSearch",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "parameters": [
+              { "name": "key", "in": "query", "required": true, "schema": { "type": "string" } },
+              { "name": "next", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Cursor ID from previous response next_cursor" },
+              { "name": "category", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Comma-separated categories (doujinshi, manga, artist-cg, game-cg, western, non-h, image-set, cosplay, asian-porn, misc)" },
+              { "name": "min_rating", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 2, "maximum": 5 }, "description": "Minimum rating filter (f_srdd)" }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/exhentai/popular": {
+          "get": {
+            "summary": "Get popular exhentai galleries (requires EXHENTAI_COOKIE)",
+            "operationId": "exhentaiPopular",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/exhentai/random": {
+          "get": {
+            "summary": "Get random exhentai gallery from popular feed (requires EXHENTAI_COOKIE)",
+            "operationId": "exhentaiRandom",
+            "security": [
+              { "bearerAuth": [] },
+              { "apiKeyHeader": [] },
+              { "apiKeyQuery": [] }
+            ],
+            "responses": { "200": { "description": "Success" } }
+          }
+        },
+        "/exhentai/image/{gid}/{key}/{page}": {
+          "get": {
+            "summary": "Stream proxied exhentai page image on demand (requires EXHENTAI_COOKIE)",
+            "operationId": "exhentaiImageProxy",
+            "security": [],
+            "parameters": [
+              { "name": "gid", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "key", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "page", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "responses": { "200": { "description": "Image stream" } }
+          }
+        },
         "/hitomi/image/{book}/{file}": {
           "get": {
             "summary": "Stream proxied hitomi gallery image (.webp or .avif)",

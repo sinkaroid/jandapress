@@ -12,6 +12,8 @@ pub struct Config {
     pub redis_url: Option<String>,
     pub expire_cache: u64, // In hours
     pub nhentai_api_key: Option<String>,
+    pub exhentai_cookie: Option<String>,
+    pub exhentai_max_auto_viewer_pages: u32,
     pub user_agent: String,
     pub enable_debug_log: bool,
     pub malloc_trim: bool,
@@ -39,6 +41,14 @@ impl fmt::Debug for Config {
             .field(
                 "nhentai_api_key",
                 &self.nhentai_api_key.as_ref().map(|_| "***"),
+            )
+            .field(
+                "exhentai_cookie",
+                &self.exhentai_cookie.as_ref().map(|_| "***"),
+            )
+            .field(
+                "exhentai_max_auto_viewer_pages",
+                &self.exhentai_max_auto_viewer_pages,
             )
             .field("user_agent", &self.user_agent)
             .field("enable_debug_log", &self.enable_debug_log)
@@ -126,7 +136,7 @@ fn read_non_empty<F: Fn(&str) -> Option<String>>(get: F, key: &str) -> Option<St
         .filter(|s| !s.is_empty())
 }
 
-fn parse_bool_env(val: &str) -> bool {
+pub(crate) fn parse_bool_env(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
@@ -209,6 +219,8 @@ impl Config {
                     redis_url,
                     expire_cache,
                     nhentai_api_key,
+                    exhentai_cookie: read_non_empty(|key| env::var(key).ok(), "EXHENTAI_COOKIE"),
+                    exhentai_max_auto_viewer_pages: 10,
                     user_agent,
                     enable_debug_log: read_non_empty(|key| env::var(key).ok(), "ENABLE_DEBUG_LOG")
                         .map(|v| parse_bool_env(&v))
@@ -288,6 +300,27 @@ impl Config {
         F: Fn(&str) -> Option<String>,
     {
         let jandapress_auth = read_non_empty(&get, "JANDAPRESS_AUTH");
+        let exhentai_cookie = read_non_empty(&get, "EXHENTAI_COOKIE");
+        let exhentai_max_auto_viewer_pages = match read_non_empty(
+            &get,
+            "EXHENTAI_MAX_AUTO_VIEWER_PAGES",
+        ) {
+            None => 10,
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) if v >= 1 => v,
+                _ if strict => {
+                    return Err(format!(
+                        "Invalid EXHENTAI_MAX_AUTO_VIEWER_PAGES '{raw}': must be a positive integer"
+                    ));
+                }
+                _ => {
+                    warn!(
+                        "Invalid EXHENTAI_MAX_AUTO_VIEWER_PAGES '{raw}'; falling back to default 10"
+                    );
+                    10
+                }
+            },
+        };
         let raw_proxy = read_non_empty(&get, "PROXY_URL")
             .or_else(|| read_non_empty(&get, "JANDAPRESS_PROXY_URL"));
         let proxy_url = match raw_proxy.as_deref().map(validate_proxy_url).transpose() {
@@ -340,6 +373,8 @@ impl Config {
             redis_url,
             expire_cache,
             nhentai_api_key,
+            exhentai_cookie,
+            exhentai_max_auto_viewer_pages,
             user_agent,
             enable_debug_log,
             malloc_trim,

@@ -1,6 +1,7 @@
 use crate::jandapress::JandaPress;
 use crate::scraper::{
-    asmhentai, hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai, threehentai,
+    asmhentai, ehentai, hentai2read, hentaifox, hitomi, nhentai, pururin, simply_hentai,
+    threehentai,
 };
 use async_graphql::{Context, Object, Schema, SimpleObject};
 use serde::Deserialize;
@@ -600,6 +601,158 @@ impl HitomiQueries {
     }
 }
 
+// --- ehentai ---
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct EhentaiPageRef {
+    pub page: i32,
+    pub key: String,
+    pub url: String,
+    pub image_url: String,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct EhentaiGetData {
+    pub title: String,
+    pub title_jpn: String,
+    pub id: i64,
+    pub token: String,
+    pub book: String,
+    pub category: String,
+    pub thumb: String,
+    pub uploader: String,
+    pub language: String,
+    pub artist: Vec<String>,
+    pub group: Vec<String>,
+    pub parodies: Vec<String>,
+    pub characters: Vec<String>,
+    pub tags: Vec<String>,
+    pub num_pages: i32,
+    pub filesize: i64,
+    pub rating: f64,
+    pub expunged: bool,
+    pub torrentcount: i32,
+    pub upload_date: String,
+    pub viewer_page: i32,
+    pub total_viewer_pages: i32,
+    pub has_next_page: bool,
+    pub has_more: bool,
+    pub pages_truncated: bool,
+    pub pages: Vec<EhentaiPageRef>,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct EhentaiGetResult {
+    pub success: bool,
+    pub data: EhentaiGetData,
+    pub source: String,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct EhentaiSearchData {
+    pub title: String,
+    pub id: i64,
+    pub token: String,
+    pub book: String,
+    pub category: String,
+    pub thumb: String,
+    pub uploader: String,
+    pub posted: String,
+    pub num_pages: i32,
+    pub tags: Vec<String>,
+    pub url: String,
+}
+
+#[derive(SimpleObject, Deserialize, Clone)]
+pub struct EhentaiSearchResult {
+    pub success: bool,
+    pub data: Vec<EhentaiSearchData>,
+    pub next_cursor: Option<String>,
+    pub source: String,
+}
+
+pub struct EhentaiQueries {
+    default_ex: bool,
+}
+
+#[Object]
+impl EhentaiQueries {
+    async fn get(
+        &self,
+        ctx: &Context<'_>,
+        book: String,
+        #[graphql(default = 0)] p: i32,
+        #[graphql(default = false)] all: bool,
+    ) -> Result<EhentaiGetResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        if p < 0 {
+            return Err("Parameter p must be a non-negative integer".into());
+        }
+        let base_url = ctx
+            .data_opt::<RequestBaseUrl>()
+            .map(|b| b.0.as_str())
+            .unwrap_or("");
+        let val =
+            ehentai::scrape_get(janda, &book, p as u32, all, self.default_ex, base_url).await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+
+    async fn search(
+        &self,
+        ctx: &Context<'_>,
+        key: String,
+        next: Option<String>,
+        category: Option<String>,
+        min_rating: Option<i32>,
+    ) -> Result<EhentaiSearchResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        if key.trim().is_empty() {
+            return Err("Parameter key is required".into());
+        }
+        let cursor = match next.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) if !c.chars().all(|ch| ch.is_ascii_digit()) => {
+                return Err("Parameter next must be a numeric cursor ID".into());
+            }
+            other => other,
+        };
+        let category_mask = match category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => Some(ehentai::parse_category_mask(c)?),
+            None => None,
+        };
+        let rating = match min_rating {
+            None => None,
+            Some(v) if (2..=5).contains(&v) => Some(v as u8),
+            Some(_) => return Err("Parameter min_rating must be an integer between 2 and 5".into()),
+        };
+        let val =
+            ehentai::scrape_search(janda, &key, cursor, category_mask, rating, self.default_ex)
+                .await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+
+    async fn popular(
+        &self,
+        ctx: &Context<'_>,
+    ) -> Result<EhentaiSearchResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        let val = ehentai::scrape_popular(janda, self.default_ex).await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+
+    async fn random(&self, ctx: &Context<'_>) -> Result<EhentaiGetResult, async_graphql::Error> {
+        let janda = ctx.data::<JandaPress>()?;
+        let base_url = ctx
+            .data_opt::<RequestBaseUrl>()
+            .map(|b| b.0.as_str())
+            .unwrap_or("");
+        let val = ehentai::scrape_random(janda, self.default_ex, base_url).await?;
+        let res = serde_json::from_value(val)?;
+        Ok(res)
+    }
+}
+
 // --- Root Schema ---
 
 pub struct Query;
@@ -638,6 +791,14 @@ impl Query {
 
     async fn hitomi(&self) -> HitomiQueries {
         HitomiQueries
+    }
+
+    async fn ehentai(&self) -> EhentaiQueries {
+        EhentaiQueries { default_ex: false }
+    }
+
+    async fn exhentai(&self) -> EhentaiQueries {
+        EhentaiQueries { default_ex: true }
     }
 }
 
