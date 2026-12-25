@@ -3,7 +3,8 @@ use crate::config::{Config, sanitize_url_credentials};
 use crate::error::AppError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{NoProxy, Proxy, StatusCode};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub struct JandaPress {
     pub cache: CacheManager,
     #[allow(dead_code)]
     pub nhentai_api_key: Option<String>,
+    pub exhentai_cookie: Option<String>,
+    pub exhentai_max_auto_viewer_pages: u32,
     pub user_agent: String,
     pub public_base_url: Option<String>,
     pub auth_key_digest: Option<[u8; 32]>,
@@ -149,6 +152,10 @@ impl JandaPress {
             info!("Incoming API auth disabled (default public access)");
         }
 
+        if config.exhentai_cookie.is_some() {
+            info!("ExHentai cookie configured (EXHENTAI_COOKIE)");
+        }
+
         Self {
             client,
             proxy_client,
@@ -157,6 +164,8 @@ impl JandaPress {
             proxy_tripped: Arc::new(AtomicBool::new(false)),
             cache,
             nhentai_api_key: config.nhentai_api_key.clone(),
+            exhentai_cookie: config.exhentai_cookie.clone(),
+            exhentai_max_auto_viewer_pages: config.exhentai_max_auto_viewer_pages,
             user_agent: config.user_agent.clone(),
             public_base_url: config.public_base_url.clone(),
             auth_key_digest,
@@ -372,6 +381,81 @@ impl JandaPress {
         }
 
         Ok(json)
+    }
+
+    pub async fn fetch_body_with_cookie(
+        &self,
+        cache_key: &str,
+        url: &str,
+        cookie: &str,
+    ) -> Result<Vec<u8>, AppError> {
+        if let Some(cached) = self.cache.get(cache_key).await {
+            debug!("Fetching from cache: {}", cache_key);
+            return Ok(cached);
+        }
+
+        debug!("Fetching from source with cookie: {}", url);
+        let res = self
+            .send_with_direct_fallback(|client| {
+                client
+                    .get(url)
+                    .header(USER_AGENT, &self.user_agent)
+                    .header(reqwest::header::COOKIE, cookie)
+            })
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(AppError::ScraperError {
+                status: res.status(),
+                message: format!("Request failed with status {}", res.status()),
+            });
+        }
+
+        let bytes = res.bytes().await?.to_vec();
+        self.cache.set(cache_key, &bytes).await;
+        Ok(bytes)
+    }
+
+    pub async fn fetch_post_json<B, R>(
+        &self,
+        cache_key: &str,
+        url: &str,
+        body: &B,
+    ) -> Result<R, AppError>
+    where
+        B: Serialize + Sync,
+        R: Serialize + DeserializeOwned,
+    {
+        if let Some(cached_bytes) = self.cache.get(cache_key).await {
+            debug!("Fetching from cache: {}", cache_key);
+            if let Ok(parsed) = serde_json::from_slice::<R>(&cached_bytes) {
+                return Ok(parsed);
+            }
+        }
+
+        debug!("Fetching POST JSON from source: {}", url);
+        let res = self
+            .send_with_direct_fallback(|client| {
+                client
+                    .post(url)
+                    .header(USER_AGENT, &self.user_agent)
+                    .json(body)
+            })
+            .await?;
+
+        if !res.status().is_success() {
+            return Err(AppError::ScraperError {
+                status: res.status(),
+                message: format!("Request failed with status {}", res.status()),
+            });
+        }
+
+        let parsed = res.json::<R>().await?;
+        if let Ok(bytes) = serde_json::to_vec(&parsed) {
+            self.cache.set(cache_key, &bytes).await;
+        }
+
+        Ok(parsed)
     }
 
     pub fn current_process(&self) -> (String, String) {

@@ -151,6 +151,14 @@ pub(crate) fn build_app(janda: JandaPress, enable_graphql: bool) -> Router {
         .route("/hitomi/get", get(rest::hitomi_get))
         .route("/hitomi/search", get(rest::hitomi_search))
         .route("/hitomi/random", get(rest::hitomi_random))
+        .route("/ehentai/get", get(rest::ehentai_get))
+        .route("/ehentai/search", get(rest::ehentai_search))
+        .route("/ehentai/popular", get(rest::ehentai_popular))
+        .route("/ehentai/random", get(rest::ehentai_random))
+        .route("/exhentai/get", get(rest::exhentai_get))
+        .route("/exhentai/search", get(rest::exhentai_search))
+        .route("/exhentai/popular", get(rest::exhentai_popular))
+        .route("/exhentai/random", get(rest::exhentai_random))
         .route_layer(axum::middleware::from_fn_with_state(
             janda.clone(),
             rate_limiter_middleware,
@@ -165,9 +173,17 @@ pub(crate) fn build_app(janda: JandaPress, enable_graphql: bool) -> Router {
         ))
         .layer(tower_http::cors::CorsLayer::permissive()); // Permissive CORS wraps auth so OPTIONS preflights and 401 JSON work in browsers
 
-    // D. Hitomi streaming image proxy (excluded from auth and 50 req/15m rate limiter)
+    // D. Streaming media proxy routes (excluded from auth and 50 req/15m rate limiter)
     let hitomi_image_route = Router::<JandaPress>::new()
         .route("/hitomi/image/{book}/{file}", get(rest::hitomi_image))
+        .route(
+            "/ehentai/image/{gid}/{key}/{page}",
+            get(rest::ehentai_image),
+        )
+        .route(
+            "/exhentai/image/{gid}/{key}/{page}",
+            get(rest::exhentai_image),
+        )
         .layer(tower_http::cors::CorsLayer::permissive());
 
     // 7. Assemble final Router

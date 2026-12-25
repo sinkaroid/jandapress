@@ -1,4 +1,5 @@
 pub mod asmhentai;
+pub mod ehentai;
 pub mod hentai2read;
 pub mod hentaifox;
 pub mod hitomi;
@@ -18,3 +19,7 @@ pub const THREEHENTAI_URL: &str = "http://3hentai.net";
 pub const HITOMI_URL: &str = "https://hitomi.la";
 pub const HITOMI_LTN_URL: &str = "https://ltn.gold-usergeneratedcontent.net";
 pub const HITOMI_CDN_DOMAIN: &str = "gold-usergeneratedcontent.net";
+pub const EHENTAI_URL: &str = "https://e-hentai.org";
+pub const EHENTAI_API_URL: &str = "https://api.e-hentai.org/api.php";
+pub const EXHENTAI_URL: &str = "https://exhentai.org";
+pub const EXHENTAI_API_URL: &str = "https://api.exhentai.org/api.php";
