@@ -176,6 +176,11 @@ USER_AGENT = "yourCustomApp/version Rust/1.96.0"
 # optional: trust X-Forwarded-For / X-Real-IP when cf-connecting-ip etc. are absent (default: false)
 ALLOW_UNTRUSTED_PROXY_HEADERS = false
 
+# optional: enable per-IP rate limiting and slow-down (default: false = disabled)
+RATE_LIMIT_ENABLED = false
+# RATE_LIMIT_MAX = 50
+# RATE_LIMIT_WINDOW_SECS = 900
+
 # debug log default is false (sets jandapress=debug,info)
 ENABLE_DEBUG_LOG = false
 
@@ -265,6 +270,7 @@ By default, `JANDAPRESS_AUTH` is unset/empty and all endpoints are public. Set `
   - `?jandapress_auth=<key>` (does not collide with `?key=` search param; avoid in production URLs since reverse proxies and browser history may log query strings)
 - **Always public routes**: `/`, `/hitomi/image/{book}/{file}`, `/ehentai/image/{gid}/{key}/{page}`, `/exhentai/image/{gid}/{key}/{page}`, `/metrics`, `/doc`, `/playground`, and `/g|/p|/h|/a/{id}` redirects.
 - **Invalid/missing key**: returns `401 Unauthorized` with `{"success":false,"message":"Unauthorized"}`.
+- **Rate limit**: authenticated requests bypass rate limiting and slow-down when `RATE_LIMIT_ENABLED=true`.
 
 ```bash
 curl -H "Authorization: Bearer jandapress" "http://localhost:3000/nhentai/get?book=577774"
