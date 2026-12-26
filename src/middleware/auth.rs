@@ -85,9 +85,12 @@ fn unauthorized_response() -> Response {
     res
 }
 
+#[derive(Clone, Copy)]
+pub struct AuthenticatedRequest;
+
 pub async fn auth_middleware(
     State(janda): State<JandaPress>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let Some(expected_digest) = janda.auth_key_digest else {
@@ -108,6 +111,7 @@ pub async fn auth_middleware(
         _ => return unauthorized_response(),
     };
 
+    req.extensions_mut().insert(AuthenticatedRequest);
     let mut res = next.run(req).await;
     if used_query_auth {
         res.headers_mut().insert(

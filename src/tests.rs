@@ -1206,7 +1206,7 @@ mod tests {
             .expect("CORS preflight request");
         assert_ne!(opt_res.status(), 401);
 
-        // First valid Bearer request returns real 200 payload & preserves full rate-limit bucket (401 floods did not increment it)
+        // First valid Bearer request returns real 200 payload & bypasses rate limiting
         let bearer_ok = client
             .get(format!("{base}/pururin/get?book=47226"))
             .header("Authorization", format!("bearer {secret}"))
@@ -1214,13 +1214,7 @@ mod tests {
             .await
             .expect("bearer auth request");
         assert_eq!(bearer_ok.status(), 200);
-        assert_eq!(
-            bearer_ok
-                .headers()
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok()),
-            Some("49")
-        );
+        assert!(bearer_ok.headers().get("x-ratelimit-remaining").is_none());
         let pururin_json: serde_json::Value = bearer_ok.json().await.expect("pururin json");
         assert_eq!(pururin_json["success"], true);
         assert_eq!(pururin_json["data"]["id"], 47226);
@@ -1677,5 +1671,110 @@ mod tests {
                 .unwrap_or("");
             assert!(ct.starts_with("image/"), "unexpected content-type: {ct}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_opt_in_rate_limit_and_auth_bypass() {
+        // 1. Defaults: rate limit disabled, max=50, window=900s
+        let default_cfg = Config::from_env_vars_checked(|_| None).expect("default config");
+        assert!(!default_cfg.rate_limit_enabled);
+        assert_eq!(default_cfg.rate_limit_max, 50);
+        assert_eq!(default_cfg.rate_limit_window_secs, 900);
+        assert!(!default_cfg.allow_untrusted_proxy_headers);
+
+        assert!(
+            Config::from_env_vars_checked(|k| match k {
+                "RATE_LIMIT_MAX" => Some("0".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::from_env_vars_checked(|k| match k {
+                "RATE_LIMIT_WINDOW_SECS" => Some("abc".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+
+        let client = reqwest::Client::new();
+
+        // 2. Disabled by default: >50 requests succeed without 429 or x-ratelimit-limit
+        let app_default = crate::build_app(JandaPress::new(&default_cfg), false);
+        let listener_def = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_def = listener_def.local_addr().unwrap();
+        let srv_def = tokio::spawn(async move {
+            let _ = axum::serve(listener_def, app_default).await;
+        });
+        for _ in 0..55 {
+            let resp = client
+                .get(format!("http://{addr_def}/ehentai/get?book=4428103"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert!(resp.headers().get("x-ratelimit-limit").is_none());
+        }
+        srv_def.abort();
+
+        // 3. Opt-in enabled (max=2): unauthenticated hits 429 on #3
+        let rl_cfg = Config::from_env_vars_checked(|k| match k {
+            "RATE_LIMIT_ENABLED" => Some("true".to_string()),
+            "RATE_LIMIT_MAX" => Some("2".to_string()),
+            "RATE_LIMIT_WINDOW_SECS" => Some("60".to_string()),
+            _ => None,
+        })
+        .expect("rate limit config");
+        let app_rl = crate::build_app(JandaPress::new(&rl_cfg), false);
+        let listener_rl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_rl = listener_rl.local_addr().unwrap();
+        let srv_rl = tokio::spawn(async move {
+            let _ = axum::serve(listener_rl, app_rl).await;
+        });
+        for i in 1..=3 {
+            let resp = client
+                .get(format!("http://{addr_rl}/ehentai/get?book=4428103"))
+                .send()
+                .await
+                .unwrap();
+            if i <= 2 {
+                assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    resp.headers()
+                        .get("x-ratelimit-limit")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("2")
+                );
+            } else {
+                assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        srv_rl.abort();
+
+        // 4. Authenticated requests bypass rate limiting even when RATE_LIMIT_ENABLED=true
+        let auth_rl_cfg = Config::from_env_vars_checked(|k| match k {
+            "RATE_LIMIT_ENABLED" => Some("true".to_string()),
+            "RATE_LIMIT_MAX" => Some("1".to_string()),
+            "JANDAPRESS_AUTH" => Some("rl_bypass_test_key".to_string()),
+            _ => None,
+        })
+        .expect("auth + rate limit config");
+        let app_auth = crate::build_app(JandaPress::new(&auth_rl_cfg), false);
+        let listener_auth = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_auth = listener_auth.local_addr().unwrap();
+        let srv_auth = tokio::spawn(async move {
+            let _ = axum::serve(listener_auth, app_auth).await;
+        });
+        for _ in 0..4 {
+            let resp = client
+                .get(format!("http://{addr_auth}/ehentai/get?book=4428103"))
+                .header("Authorization", "Bearer rl_bypass_test_key")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert!(resp.headers().get("x-ratelimit-limit").is_none());
+        }
+        srv_auth.abort();
     }
 }
