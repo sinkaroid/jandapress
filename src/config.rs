@@ -22,6 +22,10 @@ pub struct Config {
     pub proxy_media: bool,
     pub upstream_connect_timeout: Duration,
     pub upstream_timeout: Duration,
+    pub rate_limit_enabled: bool,
+    pub rate_limit_max: u32,
+    pub rate_limit_window_secs: u64,
+    pub allow_untrusted_proxy_headers: bool,
 }
 
 impl fmt::Debug for Config {
@@ -61,6 +65,13 @@ impl fmt::Debug for Config {
             .field("proxy_media", &self.proxy_media)
             .field("upstream_connect_timeout", &self.upstream_connect_timeout)
             .field("upstream_timeout", &self.upstream_timeout)
+            .field("rate_limit_enabled", &self.rate_limit_enabled)
+            .field("rate_limit_max", &self.rate_limit_max)
+            .field("rate_limit_window_secs", &self.rate_limit_window_secs)
+            .field(
+                "allow_untrusted_proxy_headers",
+                &self.allow_untrusted_proxy_headers,
+            )
             .finish()
     }
 }
@@ -231,6 +242,20 @@ impl Config {
                     proxy_media: false,
                     upstream_connect_timeout: Duration::from_secs(10),
                     upstream_timeout: Duration::from_secs(15),
+                    rate_limit_enabled: read_non_empty(
+                        |key| env::var(key).ok(),
+                        "RATE_LIMIT_ENABLED",
+                    )
+                    .map(|v| parse_bool_env(&v))
+                    .unwrap_or(false),
+                    rate_limit_max: 50,
+                    rate_limit_window_secs: 900,
+                    allow_untrusted_proxy_headers: read_non_empty(
+                        |key| env::var(key).ok(),
+                        "ALLOW_UNTRUSTED_PROXY_HEADERS",
+                    )
+                    .map(|v| parse_bool_env(&v))
+                    .unwrap_or(false),
                 }
             }
         }
@@ -366,6 +391,46 @@ impl Config {
             }
         };
 
+        let rate_limit_enabled = read_non_empty(&get, "RATE_LIMIT_ENABLED")
+            .map(|v| parse_bool_env(&v))
+            .unwrap_or(false);
+
+        let rate_limit_max = match read_non_empty(&get, "RATE_LIMIT_MAX") {
+            None => 50,
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) if v >= 1 => v,
+                _ if strict => {
+                    return Err(format!(
+                        "Invalid RATE_LIMIT_MAX '{raw}': must be a positive integer"
+                    ));
+                }
+                _ => {
+                    warn!("Invalid RATE_LIMIT_MAX '{raw}'; falling back to default 50");
+                    50
+                }
+            },
+        };
+
+        let rate_limit_window_secs = match read_non_empty(&get, "RATE_LIMIT_WINDOW_SECS") {
+            None => 900,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(v) if v >= 1 => v,
+                _ if strict => {
+                    return Err(format!(
+                        "Invalid RATE_LIMIT_WINDOW_SECS '{raw}': must be a positive integer"
+                    ));
+                }
+                _ => {
+                    warn!("Invalid RATE_LIMIT_WINDOW_SECS '{raw}'; falling back to default 900s");
+                    900
+                }
+            },
+        };
+
+        let allow_untrusted_proxy_headers = read_non_empty(&get, "ALLOW_UNTRUSTED_PROXY_HEADERS")
+            .map(|v| parse_bool_env(&v))
+            .unwrap_or(false);
+
         Ok(Self {
             port,
             jandapress_graphql,
@@ -383,6 +448,10 @@ impl Config {
             proxy_media,
             upstream_connect_timeout: Duration::from_secs(connect_secs),
             upstream_timeout: Duration::from_secs(timeout_secs),
+            rate_limit_enabled,
+            rate_limit_max,
+            rate_limit_window_secs,
+            allow_untrusted_proxy_headers,
         })
     }
 }

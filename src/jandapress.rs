@@ -116,7 +116,12 @@ impl JandaPress {
         proxy_client: Option<reqwest::Client>,
     ) -> Self {
         let cache = CacheManager::new(config.redis_url.as_deref(), config.expire_cache);
-        let rate_limit = RateLimitState::new();
+        let rate_limit = RateLimitState::new(
+            config.rate_limit_enabled,
+            config.rate_limit_max,
+            config.rate_limit_window_secs,
+            config.allow_untrusted_proxy_headers,
+        );
 
         let mut nhentai_headers = HeaderMap::new();
         nhentai_headers.insert(
